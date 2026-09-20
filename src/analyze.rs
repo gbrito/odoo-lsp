@@ -12,16 +12,18 @@ use dashmap::DashMap;
 use fomat_macros::fomat;
 use lasso::Spur;
 use ropey::Rope;
+use scopeguard::defer;
 use tracing::{instrument, trace};
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
+use crate::prelude::*;
 use crate::{
 	ImStr, dig, format_loc,
 	index::{_G, _I, _R, Index, Symbol},
 	model::{Method, ModelName, PropertyInfo},
 	prelude::PathSymbol,
 	test_utils,
-	utils::{ByteOffset, ByteRange, Defer, PreTravel, RangeExt, TryResultExt, python_next_named_sibling, python_parser, rope_conv},
+	utils::{ByteOffset, ByteRange, PreTravel, RangeExt, TryResultExt, python_next_named_sibling, python_parser, rope_conv},
 };
 use ts_macros::query;
 
@@ -51,30 +53,7 @@ macro_rules! _TR {
 	};
 }
 
-pub static MODEL_METHODS: phf::Set<&str> = phf::phf_set!(
-	"create",
-	"copy",
-	"name_create",
-	"browse",
-	"filtered",
-	"filtered_domain",
-	"sorted",
-	"search",
-	"search_fetch",
-	"name_search",
-	"ensure_one",
-	"with_context",
-	"with_user",
-	"with_company",
-	"with_env",
-	"sudo",
-	"exists",
-	"concat",
-	// TODO: Limit to Forms only
-	"new",
-	"edit",
-	"save",
-);
+pub static FORM_METHODS: phf::Set<&str> = phf::phf_set!("new", "edit", "save");
 
 /// Describes an attribute of the Odoo Environment (odoo.api.Environment).
 #[derive(Debug, Clone, Copy)]
@@ -166,8 +145,6 @@ pub enum Type {
 	/// Functions that return another model, regardless of input.
 	ModelFn(ImStr),
 	Model(ImStr),
-	/// Unresolved model.
-	Record(ImStr),
 	Super,
 	Method(ModelName, ImStr),
 	/// Module-level function reference (file path, function name).
@@ -178,7 +155,7 @@ pub enum Type {
 	HttpRequest,
 	Dict(TypeId, TypeId),
 	/// A bag of enumerated properties and their types
-	DictBag(Vec<(DictKey, TypeId)>),
+	DictBag(Properties),
 	/// Equivalent to Value, but may have a better semantic name
 	PyBuiltin(ImStr),
 	List(ListElement),
@@ -245,9 +222,10 @@ impl Debug for DictKey {
 #[derive(Clone, Debug)]
 pub enum FunctionParam {
 	Param(ImStr),
-	/// `(positional_separator)`
+	/// `(positional_separator)`, a single slash `/`
 	PosEnd,
 	/// `(keyword_separator)` or `(list_splat_pattern)`
+	/// a star `*` optionally followed by a catch-all argument
 	EitherEnd(Option<ImStr>),
 	/// `(default_parameter)`
 	Named(ImStr),
@@ -271,6 +249,11 @@ impl core::fmt::Display for FunctionParam {
 pub struct TypeCache {
 	types: boxcar::Vec<Type>,
 	ids: DashMap<Type, TypeId>,
+}
+
+#[derive(Debug)]
+enum PrepareCallScopeError {
+	NeedsArguments,
 }
 
 impl TypeCache {
@@ -342,6 +325,46 @@ impl Debug for TypeId {
 	}
 }
 
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
+pub struct Properties(Vec<(DictKey, TypeId)>);
+
+impl Debug for Properties {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+impl Properties {
+	pub fn set(&mut self, key: DictKey, val: TypeId) {
+		if let Some(pos) = self.0.iter().position(|(prop, _)| *prop == key) {
+			self.0[pos].1 = val;
+		} else {
+			self.0.push((key, val));
+		}
+	}
+	#[inline]
+	pub fn set_key(&mut self, key: ImStr, val: TypeId) {
+		self.set(DictKey::String(key), val)
+	}
+	pub fn merge(&mut self, other: &Self) {
+		for (key, val) in &other.0 {
+			self.set(key.clone(), *val);
+		}
+	}
+	#[inline]
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+	#[inline]
+	pub fn splay(&self) -> &[(DictKey, TypeId)] {
+		&self.0
+	}
+	#[inline]
+	pub fn splay_mut(&mut self) -> &mut [(DictKey, TypeId)] {
+		&mut self.0
+	}
+}
+
 pub fn normalize<'r, 'n>(node: &'r mut Node<'n>) -> &'r mut Node<'n> {
 	let mut cursor = node.walk();
 	while matches!(
@@ -354,24 +377,6 @@ pub fn normalize<'r, 'n>(node: &'r mut Node<'n>) -> &'r mut Node<'n> {
 		*node = child;
 	}
 	node
-}
-
-#[rustfmt::skip]
-query! {
-	#[derive(Debug)]
-	FieldCompletion(Name, SelfParam, Scope);
-((class_definition
-  (block
-    (expression_statement [
-      (assignment (identifier) @_name (string) @NAME)
-	  (assignment (identifier) @_inherit (list . (string) @NAME)) ])?
-    [
-      (decorated_definition
-        (function_definition
-          (parameters . (identifier) @SELF_PARAM)) @SCOPE)
-      (function_definition (parameters . (identifier) @SELF_PARAM)) @SCOPE])) @class
-  (#eq? @_inherit "_inherit")
-  (#match? @_name "^_(name|inherit)$"))
 }
 
 #[rustfmt::skip]
@@ -531,15 +536,13 @@ impl Index {
 		// 3. Parameters, e.g. self which always has a fixed type
 		// 4. Assignments (including walrus-assignment)
 		let mut scope = Scope::default();
-		let self_type = match self_type {
-			Some(type_) => &contents[type_.byte_range().shrink(1)],
-			None => "",
-		};
-		scope.super_ = Some(self_param.into());
+		let self_type = self_type.map(|type_| &contents[type_.byte_range().shrink(1)]);
 		scope.current_path = current_path;
 		scope.imports = Some(imports);
-		scope.insert(self_param.to_string(), Type::Model(self_type.into()));
-		scope.super_ = Some(self_param.into());
+		if let Some(self_type) = self_type {
+			scope.insert(self_param.to_string(), Type::Model(self_type.into()));
+			scope.super_ = Some(self_param.into());
+		}
 
 		// special case: is this a property?
 		// TODO: fields
@@ -547,7 +550,7 @@ impl Index {
 		if node_at_cursor.kind() == "identifier" && fn_scope.child_by_field_name("name") == Some(node_at_cursor) {
 			return Some((
 				_T!(Type::Method(
-					_I(self_type).into(),
+					_I(self_type?).into(),
 					contents[node_at_cursor.byte_range()].into()
 				)),
 				scope,
@@ -596,21 +599,14 @@ impl Index {
 					scope.insert(lhs.to_string(), _TR!(id).clone());
 				} else if lhs.kind() == "subscript"
 					&& let Some(map) = dig!(lhs, identifier)
-					&& let Some(key) = dig!(lhs, string(1).string_content(1))
+					&& let Some(key) = dig!(lhs, string[1].string_content[1])
 					&& let Some(rhs) = python_next_named_sibling(lhs)
 					&& let type_ = self.type_of(rhs, scope, contents)
 					&& let Some(Type::DictBag(properties)) = scope.get_mut(&contents[map.byte_range()])
 				{
 					let type_ = type_.unwrap_or_else(|| _T!(Type::Value));
 					let key = &contents[key.byte_range()];
-					if let Some(idx) = properties.iter().position(|(prop, _)| match prop {
-						DictKey::String(prop) => prop.as_str() == key,
-						DictKey::Type(_) => false,
-					}) {
-						properties[idx].1 = type_;
-					} else {
-						properties.push((DictKey::String(ImStr::from(key)), type_));
-					}
+					properties.set_key(key.into(), type_);
 				} else if lhs.kind() == "pattern_list"
 					&& let Some(rhs) = python_next_named_sibling(lhs)
 					&& let Some(type_) = self.type_of(rhs, scope, contents)
@@ -706,7 +702,7 @@ impl Index {
 						let key = &contents[key.byte_range()];
 
 						if let Some(Type::DictBag(properties)) = scope.get_mut(&contents[map.byte_range()])
-							&& let Some((_, slot)) = properties.iter_mut().find(|(prop, id)| match prop {
+							&& let Some((_, slot)) = properties.splay_mut().iter_mut().find(|(prop, id)| match prop {
 								DictKey::String(prop) => {
 									prop.as_str() == key && _T!(Type::List(ListElement::Vacant)) == *id
 								}
@@ -725,35 +721,26 @@ impl Index {
 
 					let mut properties = core::mem::take(properties);
 					let mut cursor = args.walk();
-					let mut children = args.named_children(&mut cursor);
-					if let Some(first) = children.by_ref().next()
-						&& let Some(tid) = self.type_of(first, scope, contents)
+					let mut children = args.named_children(&mut cursor).peekable();
+					if let Some(first) = children.peek()
+						&& let Some(tid) = self.type_of(*first, scope, contents)
 						&& let Type::DictBag(update_props) = _TR!(tid)
 					{
-						properties.extend(update_props.clone());
+						properties.merge(update_props);
+						children.next();
 					}
 
-					for named_arg in children {
-						if named_arg.kind() == "keyword_argument"
-							&& let Some(name) = named_arg.child_by_field_name("name")
-							&& let Some(value) = named_arg.child_by_field_name("value")
-						{
-							let key = &contents[name.byte_range()];
+					for arg in children {
+						if let Some((arg, value)) = arg.as_keyword_argument() {
+							let key = &contents[arg.byte_range()];
 							let type_ = self.type_of(value, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-							if let Some(idx) = properties.iter().position(|(prop, _)| match prop {
-								DictKey::String(prop) => prop.as_str() == key,
-								DictKey::Type(_) => false,
-							}) {
-								properties[idx].1 = type_;
-							} else {
-								properties.push((DictKey::String(ImStr::from(key)), type_));
-							}
-						} else if named_arg.kind() == "dictionary_splat"
-							&& let Some(value) = named_arg.named_child(0)
+							properties.set_key(key.into(), type_);
+						} else if arg.kind() == "dictionary_splat"
+							&& let Some(value) = arg.python_nth_named_child::<0>()
 							&& let Some(tid) = self.type_of(value, scope, contents)
 							&& let Type::DictBag(update_props) = _TR!(tid)
 						{
-							properties.extend(update_props.clone());
+							properties.merge(update_props);
 						}
 					}
 
@@ -810,7 +797,7 @@ impl Index {
 				//         (identifier)))       ; alias
 				//     (block ...))
 				if let Some(as_pattern) = dig!(node, as_pattern)
-					&& let Some(as_pattern_target) = dig!(as_pattern, as_pattern_target(1))
+					&& let Some(as_pattern_target) = dig!(as_pattern, as_pattern_target[1])
 					&& let Some(alias) = dig!(as_pattern_target, identifier)
 				{
 					let alias_name = &contents[alias.byte_range()];
@@ -891,7 +878,7 @@ impl Index {
 						Some(_T!(Type::Model(contents[rhs.byte_range().shrink(1)].into())))
 					}
 					Type::Env => Some(_T!["unknown"]),
-					Type::Model(_) | Type::Record(_) => Some(obj_ty),
+					Type::Model(_) => Some(obj_ty),
 					Type::Dict(key, value) => {
 						let rhs = self.type_of(rhs, scope, contents);
 						// FIXME: We trust that the user makes the correct judgment here and returns the type requested.
@@ -899,9 +886,9 @@ impl Index {
 					}
 					Type::DictBag(properties) => {
 						// compare by key
-						if let Some(rhs) = dig!(rhs, string_content(1)) {
+						if let Some(rhs) = dig!(rhs, string_content[1]) {
 							let rhs = &contents[rhs.byte_range()];
-							for (key, value) in properties {
+							for (key, value) in properties.splay() {
 								match key {
 									DictKey::String(key) if key.as_str() == rhs => {
 										return Some(*value);
@@ -914,7 +901,7 @@ impl Index {
 
 						// compare by type
 						let rhs = self.type_of(rhs, scope, contents)?;
-						for (key, value) in properties {
+						for (key, value) in properties.splay() {
 							match key {
 								DictKey::Type(key) if *key == rhs => return Some(*value),
 								DictKey::Type(_) | DictKey::String(_) => {}
@@ -1000,19 +987,8 @@ impl Index {
 			}
 			"dictionary_comprehension" => {
 				let pair = dig!(node, pair)?;
-				let mut comprehension_scope;
-				let mut pair_scope = scope;
-				if let Some(for_in_clause) = dig!(node, for_in_clause(1))
-					&& let Some(scrutinee) = for_in_clause.child_by_field_name("left")
-					&& let Some(iteratee) = for_in_clause.child_by_field_name("right")
-					&& let Some(iter_ty) = self.type_of(iteratee, scope, contents)
-					&& let Some(iter_ty) = self.type_of_iterable(iter_ty)
-				{
-					// FIXME: How to prevent this clone?
-					comprehension_scope = Scope::new(Some(scope.clone()));
-					self.destructure_into_patternlist_like(scrutinee, iter_ty, &mut comprehension_scope, contents);
-					pair_scope = &comprehension_scope;
-				}
+				let comprehension_scope = self.comprehension_scope(node, scope, contents);
+				let pair_scope = comprehension_scope.as_ref().unwrap_or(scope);
 				let lhs = pair
 					.named_child(0)
 					.and_then(|lhs| self.type_of(lhs, pair_scope, contents));
@@ -1027,14 +1003,14 @@ impl Index {
 				}
 			}
 			"dictionary" => {
-				let mut properties = vec![];
+				let mut properties = Properties::default();
 				for child in node.named_children(&mut node.walk()) {
 					if child.kind() == "pair"
 						&& let Some(lhs) = child.child_by_field_name("key")
 						&& let Some(rhs) = child.child_by_field_name("value")
 					{
 						let key;
-						if let Some(lhs) = dig!(lhs, string_content(1)) {
+						if let Some(lhs) = dig!(lhs, string_content[1]) {
 							key = DictKey::String(ImStr::from(&contents[lhs.byte_range()]));
 						} else if matches!(lhs.kind(), "true" | "false" | "string" | "none" | "float" | "integer") {
 							key = DictKey::Type(_T!( @contents[lhs.byte_range()]));
@@ -1045,7 +1021,13 @@ impl Index {
 						}
 
 						let value = self.type_of(rhs, scope, contents).unwrap_or_else(|| _T!(Type::Value));
-						properties.push((key, value));
+						properties.set(key, value);
+					} else if child.kind() == "dictionary_splat"
+						&& let Some(splat) = child.python_nth_named_child::<0>()
+						&& let Some(splat) = self.type_of(splat, scope, contents)
+						&& let Type::DictBag(splat) = _TR!(splat)
+					{
+						properties.merge(splat);
 					}
 				}
 				Some(_T!(Type::DictBag(properties)))
@@ -1070,6 +1052,12 @@ impl Index {
 					Some(self.type_of(child, scope, contents).unwrap_or(value_id))
 				});
 				Some(_T!(Type::Tuple(tuple.collect())))
+			}
+			"generator_expression" => {
+				let body = node.python_nth_named_child::<0>()?;
+				let comprehension_scope = self.comprehension_scope(node, scope, contents)?;
+				let body_ty = self.type_of(body, &comprehension_scope, contents);
+				Some(_T!(Type::Iterable(body_ty)))
 			}
 			"string" => Some(_T!( @ "str")),
 			"integer" => Some(_T!( @ "int")),
@@ -1098,6 +1086,16 @@ impl Index {
 			}
 			_ => None,
 		}
+	}
+	fn comprehension_scope(&self, node: Node, scope: &Scope, contents: &str) -> Option<Scope> {
+		let for_in = dig!(node, for_in_clause[1])?;
+		let lhs = for_in.child_by_field_name("left")?;
+		let rhs = for_in.child_by_field_name("right")?;
+		let iter_ty = self.type_of(rhs, scope, contents)?;
+		let inner = self.type_of_iterable(iter_ty)?;
+		let mut comprehension_scope = Scope::new(Some(scope.clone()));
+		self.destructure_into_patternlist_like(lhs, inner, &mut comprehension_scope, contents);
+		Some(comprehension_scope)
 	}
 	fn wrap_in_container<F: FnOnce(Type) -> Type>(type_: Type, producer: F) -> Type {
 		match type_ {
@@ -1157,6 +1155,12 @@ impl Index {
 					let body_ty = self.type_of(body, scope, contents).unwrap_or_else(|| _T!(Type::Value));
 					return Some(_T!(Type::Dict(_T!(Type::Value), body_ty)));
 				}
+				"next" => {
+					let arg = dig!(call, generator_expression[1]).or_else(|| dig!(call, [1].[0]))?;
+					let arg = self.type_of(arg, scope, contents)?;
+					let iter = self.type_of_iterable(arg)?;
+					return Some(iter);
+				}
 				"super" => {}
 				func_name => {
 					// Try to look up as a module-level function
@@ -1203,15 +1207,16 @@ impl Index {
 		let func = self.type_of(func, scope, contents)?;
 		match _TR!(func) {
 			Type::RefFn => {
-				// (call (_) @func (argument_list . (string) @xml_id))
-				let xml_id = call.named_child(1)?.named_child(0)?;
-				if xml_id.kind() == "string" {
-					Some(_T!(Type::Record(contents[xml_id.byte_range().shrink(1)].into())))
-				} else {
-					None
-				}
+				let xml_id = dig!(call, [1].[0].string_content[1])?;
+				let record = self.records.get(&_G(&contents[xml_id.byte_range()])?)?;
+				let model = match record.model {
+					Some(model) => _R(model).into(),
+					None => "_unknown".into(),
+				};
+				Some(_T!(Type::Model(model)))
 			}
 			Type::ModelFn(model) => Some(_T!(Type::Model(model.clone()))),
+			Type::Model(model) => Some(_T!(Type::Model(model.clone()))),
 			Type::Super => Some(_T!(scope.get(scope.super_.as_deref()?).cloned()?)),
 			Type::Method(model, mapped) if mapped.as_str() == "mapped" => {
 				// (call (_) @func (argument_list . [(string) (lambda)] @mapped))
@@ -1282,7 +1287,7 @@ impl Index {
 				fn gather_attributes<'out>(contents: &'out str, arg: Node, out: &mut Vec<&'out str>) {
 					let mut cursor = arg.walk();
 					for field in arg.named_children(&mut cursor) {
-						if let Some(field) = dig!(field, string_content(1)) {
+						if let Some(field) = dig!(field, string_content[1]) {
 							let mut field = &contents[field.byte_range()];
 							if let Some((inner, _)) = field.split_once(':') {
 								field = inner;
@@ -1293,19 +1298,16 @@ impl Index {
 				}
 
 				for (idx, arg) in args.named_children(&mut args.walk()).enumerate().take(3) {
-					if arg.kind() == "keyword_argument" {
-						let out = match &contents[arg.child_by_field_name("key")?.byte_range()] {
+					if let Some((arg, value)) = arg.as_keyword_argument() {
+						let out = match &contents[arg.byte_range()] {
 							"groupby" => &mut groupby,
 							"aggregates" => &mut aggs,
 							_ => continue,
 						};
-						let Some(arg) = arg.child_by_field_name("value") else {
-							continue;
-						};
-						if arg.kind() != "list" {
+						if value.kind() != "list" {
 							continue;
 						}
-						gather_attributes(contents, arg, out);
+						gather_attributes(contents, value, out);
 						continue;
 					}
 
@@ -1331,10 +1333,41 @@ impl Index {
 				let tuple = _T!(Type::Tuple(aggs.collect()));
 				Some(_T!(Type::List(ListElement::Occupied(tuple))))
 			}
+			Type::Method(model, read) if read.as_str() == "read" => {
+				let model = Type::Model(_R(model).into());
+				let fields = dig!(call, [1].list)?;
+				let mut dict = Properties::default();
+				for field in fields.named_children(&mut fields.walk()) {
+					let Some(field) = dig!(field, string_content[1]) else {
+						continue;
+					};
+					let key = &contents[field.byte_range()];
+					if let Some(field_ty) = self.type_of_attribute(&model, key, scope) {
+						dict.set_key(key.into(), _T!(field_ty));
+					}
+				}
+				Some(_T!(Type::List(ListElement::Occupied(_T!(Type::DictBag(dict))))))
+			}
 			Type::Method(model, method) => {
 				let method = _G(method)?;
 				let args = self.prepare_call_scope(*model, method.into(), call, scope, contents);
-				Some(self.eval_method_rtype(method.into(), **model, args)?)
+				match args {
+					Ok(args) => Some(self.eval_method_rtype(method.into(), **model, args)?),
+					Err(PrepareCallScopeError::NeedsArguments) => {
+						self.eval_method_rtype(method.into(), **model, None);
+						let args = self
+							.prepare_call_scope(*model, method.into(), call, scope, contents)
+							.inspect_err(|_| {
+								error!(
+									"bug: eval_method_rtype could not prepare args after first eval for {}::{}",
+									_R(**model),
+									_R(method)
+								)
+							})
+							.unwrap_or_default();
+						Some(self.eval_method_rtype(method.into(), **model, args)?)
+					}
+				}
 			}
 			Type::PythonMethod(dict, method) if dict.is_dict() => {
 				let Type::Dict(lhs, rhs) = _TR!(dict) else {
@@ -1356,12 +1389,12 @@ impl Index {
 				match method.as_str() {
 					"get" => {
 						let args = call.named_child(1)?;
-						let arg_as_string = dig!(args, string.string_content(1));
+						let arg_as_string = dig!(args, string.string_content[1]);
 						let argtype = args
 							.named_child(0)
 							.and_then(|node| self.type_of(node, scope, contents))
 							.unwrap_or_else(|| _T!(Type::Value));
-						items.iter().find_map(|(key, val)| match key {
+						items.splay().iter().find_map(|(key, val)| match key {
 							DictKey::String(key) => match arg_as_string {
 								None => None,
 								Some(arg) => (key.as_str() == &contents[arg.byte_range()]).then_some(*val),
@@ -1373,8 +1406,6 @@ impl Index {
 				}
 			}
 			Type::Env
-			| Type::Record(..)
-			| Type::Model(..)
 			| Type::HttpRequest
 			| Type::Value
 			| Type::PyBuiltin(..)
@@ -1390,7 +1421,7 @@ impl Index {
 		}
 	}
 
-	#[instrument(skip_all, fields(model, method))]
+	#[instrument(level = "trace", skip_all, fields(model, method), ret)]
 	fn prepare_call_scope(
 		&self,
 		model: ModelName,
@@ -1398,29 +1429,26 @@ impl Index {
 		call: Node,
 		scope: &Scope,
 		contents: &str,
-	) -> Option<(Vec<ImStr>, Scope)> {
+	) -> Result<Option<(Vec<ImStr>, Scope)>, PrepareCallScopeError> {
 		// (call
 		//   (arguments_list
 		//     (_)
 		//     (keyword_argument (identifier) (_))))
-		let arguments_list = dig!(call, argument_list(1))?;
+		let arguments_list = some!(dig!(call, argument_list[1]));
 
-		let model = self.models.populate_properties(model, &[])?;
-		let method = model.methods.as_ref()?.get(&method)?;
-		let arguments = method.arguments.clone().unwrap_or_default();
+		let model = some!(self.models.populate_properties(model, &[]));
+		let method = some!(some!(model.methods.as_ref()).get(&method));
+		let arguments = method.arguments.clone().ok_or(PrepareCallScopeError::NeedsArguments)?;
 		if arguments.is_empty() {
-			return None;
+			return Ok(None);
 		}
 
 		drop(model);
 		let mut argtypes = Scope::new(None);
 		let mut args = vec![];
 		for (idx, arg) in arguments_list.named_children(&mut arguments_list.walk()).enumerate() {
-			if arg.kind() == "keyword_argument"
-				&& let Some(key) = arg.child_by_field_name("key")
-				&& let Some(value) = arg.child_by_field_name("value")
-			{
-				let key = &contents[key.byte_range()];
+			if let Some((arg, value)) = arg.as_keyword_argument() {
+				let key = &contents[arg.byte_range()];
 				if !arguments.iter().any(|arg| match arg {
 					FunctionParam::Named(arg) => arg.as_str() == key,
 					_ => false,
@@ -1442,9 +1470,9 @@ impl Index {
 			}
 		}
 
-		Some((args, argtypes))
+		Ok(Some((args, argtypes)))
 	}
-	#[instrument(skip_all, ret)]
+	#[instrument(level = "debug", skip_all, ret)]
 	fn type_of_attribute_node(&self, attribute: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
 		let lhs = attribute.named_child(0)?;
 		let lhsid = self.type_of(lhs, scope, contents)?;
@@ -1452,7 +1480,8 @@ impl Index {
 		let rhs = attribute.named_child(1)?;
 		let attrname = &contents[rhs.byte_range()];
 		match &contents[rhs.byte_range()] {
-			"env" if matches!(lhs, Type::Model(..) | Type::Record(..) | Type::HttpRequest) => Some(Type::Env),
+			"env" if matches!(lhs, Type::Model(..) | Type::HttpRequest) => Some(Type::Env),
+			"__class__" if matches!(lhs, Type::Model(..)) => Some(lhs.clone()),
 			"website" if matches!(lhs, Type::HttpRequest) => Some(Type::Model("website".into())),
 			"ref" if matches!(lhs, Type::Env) => Some(Type::RefFn),
 			"user" if matches!(lhs, Type::Env) => Some(Type::Model("res.users".into())),
@@ -1470,21 +1499,15 @@ impl Index {
 				Some(Type::Method(model, attrname.into()))
 			}
 			dict_method @ ("items" | "get") if lhs.is_dictlike() => Some(Type::PythonMethod(lhsid, dict_method.into())),
-			func if MODEL_METHODS.contains(func) => match lhs {
-				Type::Model(model) => Some(Type::ModelFn(model.clone())),
-				Type::Record(xml_id) => {
-					let xml_id = _G(xml_id)?;
-					let record = self.records.get(&xml_id)?;
-					Some(Type::ModelFn(_R(*record.model.as_deref()?).into()))
-				}
-				_ => None,
-			},
+			func if FORM_METHODS.contains(func) => self
+				.try_resolve_model(lhs, scope)
+				.map(|model| Type::ModelFn(_R(model).into())),
 			ident if rhs.kind() == "identifier" => self.type_of_attribute(lhs, ident, scope),
 			_ => None,
 		}
 		.map(|it| _T!(it))
 	}
-	#[instrument(skip_all, fields(attr=attr), ret)]
+	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
 		let model = self.try_resolve_model(type_, scope)?;
 		let model_entry = self.models.populate_properties(model, &[])?;
@@ -1510,26 +1533,23 @@ impl Index {
 				PropertyInfo::Method => Some(Type::Method(model, attr.into())),
 			}
 		} else {
-			match attr {
-				"id" if matches!(type_, Type::Model(..) | Type::Record(..)) => Some(Type::PyBuiltin("int".into())),
-				"ids" if matches!(type_, Type::Model(..) | Type::Record(..)) => {
-					Some(Type::List(ListElement::Occupied(_T!(Type::PyBuiltin("int".into())))))
-				}
-				"display_name" if matches!(type_, Type::Model(..) | Type::Record(..)) => {
-					Some(Type::PyBuiltin("str".into()))
-				}
-				"create_date" | "write_date" if matches!(type_, Type::Model(..) | Type::Record(..)) => {
-					Some(Type::PyBuiltin("datetime".into()))
-				}
-				"create_uid" | "write_uid" if matches!(type_, Type::Model(..) | Type::Record(..)) => {
-					Some(Type::Model("res.users".into()))
-				}
-				"_fields" if matches!(type_, Type::Model(..) | Type::Record(..)) => {
-					Some(Type::Dict(_T!(Type::PyBuiltin("str".into())), _T!["ir.model.fields"]))
-				}
-				"env" if matches!(type_, Type::Model(..) | Type::Record(..) | Type::HttpRequest) => Some(Type::Env),
-				_ => None,
+			if matches!(type_, Type::Model(..) | Type::HttpRequest) && attr == "env" {
+				return Some(Type::Env);
 			}
+
+			if matches!(type_, Type::Model(..)) {
+				return match attr {
+					"id" => Some(Type::PyBuiltin("int".into())),
+					"ids" => Some(Type::List(ListElement::Occupied(_T!(Type::PyBuiltin("int".into()))))),
+					"display_name" => Some(Type::PyBuiltin("str".into())),
+					"create_date" | "write_date" => Some(Type::PyBuiltin("datetime".into())),
+					"create_uid" | "write_uid" => Some(Type::Model("res.users".into())),
+					"_fields" => Some(Type::Dict(_T!(Type::PyBuiltin("str".into())), _T!["ir.model.fields"])),
+					_ => None,
+				};
+			}
+
+			None
 		}
 	}
 	pub fn has_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> bool {
@@ -1545,12 +1565,6 @@ impl Index {
 	pub fn try_resolve_model(&self, type_: &Type, scope: &Scope) -> Option<ModelName> {
 		match type_ {
 			Type::Model(model) => Some(_G(model)?.into()),
-			Type::Record(xml_id) => {
-				// TODO: Refactor into method
-				let xml_id = _G(xml_id)?;
-				let record = self.records.get(&xml_id)?;
-				record.model
-			}
 			Type::Super => self.try_resolve_model(scope.get(scope.super_.as_deref()?)?, scope),
 			Type::Union(types) => {
 				// Return the first model found in the union
@@ -1851,7 +1865,7 @@ impl Index {
 				let preindent = " ".repeat(indent + 2);
 				let empty_properties = properties.is_empty();
 				let properties_fragment = fomat! {
-					for (key, value) in properties {
+					for (key, value) in properties.splay() {
 						(preindent)
 						match key {
 							DictKey::String(key) => { "\"" (key) "\"" }
@@ -1882,11 +1896,6 @@ impl Index {
 			}
 			Type::Env => Some("Environment".into()),
 			Type::Model(model) => Some(format!(r#"Model["{model}"]"#)),
-			Type::Record(xml_id) => {
-				let xml_id = _G(xml_id)?;
-				let record = self.records.get(&xml_id)?;
-				Some(_R(record.model?).into())
-			}
 			Type::Tuple(items) => Some(fomat! {
 				"tuple["
 				for item in items {
@@ -1979,14 +1988,14 @@ impl Index {
 			return None;
 		}
 
-		let _guard = Defer(Some(|| {
-			if let Some(model_entry) = self.models.get_mut(&model)
+		defer! {
+			if let Some(model_entry) = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))
 				&& let Some(methods) = model_entry.methods.as_ref()
 				&& let Some(method) = methods.get(&method)
 			{
 				method.pending_eval.store(false, Ordering::Relaxed);
 			}
-		}));
+		}
 
 		let (argnames, mut scope) = parameters.unwrap_or_default();
 		let cache_key = argnames
@@ -1998,8 +2007,13 @@ impl Index {
 			return Some(tid);
 		}
 
-		let location = method_obj.locations.first().cloned()?;
+		// Drop `model_entry` before the `?` may early-return: locals drop in reverse
+		// declaration order, so an early return here would otherwise run the `defer!`
+		// (which re-locks `self.models.get_mut(&model)`) while `model_entry` is still
+		// held — a reentrant same-key deadlock.
+		let location = method_obj.locations.first().cloned();
 		drop(model_entry);
+		let location = location?;
 
 		let ast;
 		let contents;
@@ -2041,24 +2055,24 @@ impl Index {
 			false
 		}
 
-		let (self_type, fn_scope, self_param) = determine_scope(ast.root_node(), &contents, end_offset.0)?;
-		let self_type = match self_type {
-			Some(type_) => &contents[type_.byte_range().shrink(1)],
-			None => "",
-		};
+		let (_, fn_scope, self_param) = determine_scope(ast.root_node(), &contents, end_offset.0)?;
+		let self_model = Type::Model(_R(model).into());
 		scope.super_ = Some(self_param.into());
-		scope.insert(self_param.to_string(), Type::Model(self_type.into()));
+		scope.insert(self_param.to_string(), self_model.clone());
 		scope.current_path = Some(location.path);
-		
+
 		// Parse imports for resolving function calls
 		let imports = std::sync::Arc::new(parse_imports(ast.root_node(), &contents));
 		scope.imports = Some(imports);
-		
+
 		let offset = fn_scope.end_byte();
 
 		// Create caller ID for call graph
 		let caller = crate::call_graph::CallableId::method(_R(model), _R(method));
 		let call_path = location.path;
+
+		// An explicit declaration (annotation or `@api.returns`) takes precedence over inference.
+		let declared = declared_rtype(fn_scope, &contents, &self_model);
 
 		// Collect ALL return types instead of breaking on the first one
 		let mut return_types: Vec<TypeId> = Vec::new();
@@ -2066,8 +2080,8 @@ impl Index {
 		let _ = Self::walk_scope(fn_scope, Some(scope), |scope, node| {
 			let entered = self.build_scope(scope, node, offset, &contents).map_break(|_| None::<()>)?;
 
-			if node.kind() == "return_statement" && is_return_in_function(node, fn_scope) {
-				if let Some(child) = node.named_child(0)
+			if declared.is_none() && node.kind() == "return_statement" && is_return_in_function(node, fn_scope) {
+				if let Some(child) = node.python_nth_named_child::<0>()
 					&& let Some(type_) = self.type_of(child, scope, &contents)
 				{
 					let type_ = type_cache().resolve(type_);
@@ -2088,44 +2102,24 @@ impl Index {
 		});
 
 		let mut model = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))?;
-		let method = Arc::make_mut(model.methods.as_mut()?.get_mut(&method)?);
+		let method = model.methods.as_mut()?.get_mut(&method)?;
+		// Methods inherited from a common ancestor (e.g. `BaseModel`) share one `Arc`, and
+		// `make_mut` below swaps this model's entry for a private clone. The deferred reset
+		// would then only reach the clone, leaving the shared original pending forever and
+		// every other inheriting model unable to evaluate it.
+		method.pending_eval.store(false, Ordering::Relaxed);
+		let method = Arc::make_mut(method);
 
 		let docstring = Self::parse_method_docstring(fn_scope, &contents)
 			.map(|doc| ImStr::from(Method::postprocess_docstring(doc)));
 		method.docstring = docstring;
 
-		if let Some(params) = fn_scope.child_by_field_name("parameters") {
-			// python parameters can be delineated by three separators:
-			// - parameters before `/` are positional only (`positional_separator`)
-			// - parameters between `/` and `*` can be either positional or named
-			// - a catch-all positional `*args` (`keyword_separator` or `list_splat_pattern`)
-			// - parameters after `*` and before `**` are named (`default_parameter`)
-			// - a catch-all named `**kwargs` (`dictionary_splat_pattern` only)
-			let mut cursor = params.walk();
-			let args = params.named_children(&mut cursor).skip(1).filter_map(|param| {
-				Some(match param.kind() {
-					"identifier" => FunctionParam::Param(ImStr::from(&contents[param.byte_range()])),
-					"positional_separator" => FunctionParam::PosEnd,
-					"keyword_separator" => FunctionParam::EitherEnd(None),
-					"list_splat_pattern" => {
-						FunctionParam::EitherEnd(Some(ImStr::from(&contents[param.named_child(0)?.byte_range()])))
-					}
-					"dictionary_splat_pattern" => FunctionParam::Kwargs("kwargs".into()),
-					"default_parameter" => {
-						let name = param.named_child(0)?;
-						let name = &contents[name.byte_range()];
-						FunctionParam::Named(ImStr::from(name))
-					}
-					_ => return None,
-				})
-			});
-			method.arguments = Some(args.collect());
-		}
-
-		method.pending_eval.store(false, Ordering::Release);
-
 		// Unify all return types into a single type (potentially a Union)
-		if let Some(tid) = type_cache().union(return_types) {
+		let tid = match declared {
+			Some(type_) => Some(_T!(type_)),
+			None => type_cache().union(return_types),
+		};
+		if let Some(tid) = tid {
 			method.eval_cache.insert(cache_key, tid);
 			Some(tid)
 		} else {
@@ -2156,13 +2150,13 @@ impl Index {
 		let func_path = path;
 		drop(funcs);
 
-		let _guard = Defer(Some(|| {
+		defer! {
 			if let Some(funcs) = self.functions.get(&func_path)
 				&& let Some(func_obj) = funcs.get(&func)
 			{
 				func_obj.pending_eval.store(false, Ordering::Relaxed);
 			}
-		}));
+		}
 
 		// Check cache first
 		let empty_key: Vec<TypeId> = vec![];
@@ -2344,7 +2338,7 @@ impl Index {
 	}
 	fn parse_method_docstring<'out>(fn_scope: Node, contents: &'out str) -> Option<&'out str> {
 		let block = fn_scope.child_by_field_name("body")?;
-		dig!(block, expression_statement.string.string_content(1)).map(|node| &contents[node.byte_range()])
+		dig!(block, expression_statement.string.string_content[1]).map(|node| &contents[node.byte_range()])
 	}
 }
 
@@ -2352,103 +2346,179 @@ impl Index {
 ///
 /// `fn_scope` is customarily a `function_definition` node.
 #[instrument(level = "trace", skip_all, ret)]
+fn declared_rtype(fn_scope: Node, contents: &str, self_model: &Type) -> Option<Type> {
+	if returns_self_decorator(fn_scope, contents) {
+		return Some(self_model.clone());
+	}
+	type_from_annotation(fn_scope.child_by_field_name("return_type")?, contents, self_model)
+}
+
+fn returns_self_decorator(fn_scope: Node, contents: &str) -> bool {
+	let Some(decorated) = fn_scope.parent().filter(|node| node.kind() == "decorated_definition") else {
+		return false;
+	};
+	decorated
+		.named_children(&mut decorated.walk())
+		.filter(|node| node.kind() == "decorator")
+		.filter_map(|decorator| dig!(decorator, call))
+		.any(|call| {
+			dig!(call, attribute.identifier[1]).is_some_and(|name| &contents[name.byte_range()] == "returns")
+				&& dig!(call, [1].string.string_content[1]).is_some_and(|arg| &contents[arg.byte_range()] == "self")
+		})
+}
+
+fn type_from_annotation(annotation: Node, contents: &str, self_model: &Type) -> Option<Type> {
+	match annotation.kind() {
+		"type" => type_from_annotation(annotation.python_nth_named_child::<0>()?, contents, self_model),
+		"identifier" | "attribute" => match contents[annotation.byte_range()].rsplit('.').next()? {
+			"Self" => Some(self_model.clone()),
+			builtin @ ("bool" | "int" | "float" | "str" | "bytes" | "date" | "datetime") => {
+				Some(Type::PyBuiltin(builtin.into()))
+			}
+			_ => None,
+		},
+		"union_type" | "binary_operator" => annotation
+			.named_children(&mut annotation.walk())
+			.find_map(|operand| type_from_annotation(operand, contents, self_model)),
+		"generic_type" => {
+			let generic = annotation.python_nth_named_child::<0>()?;
+			let arguments = annotation
+				.python_nth_named_child::<1>()
+				.filter(|node| node.kind() == "type_parameter")
+				.map(|parameters| {
+					parameters
+						.named_children(&mut parameters.walk())
+						.map(|argument| match type_from_annotation(argument, contents, self_model) {
+							Some(type_) => _T!(type_),
+							None => _T!(Type::Value),
+						})
+						.collect::<Vec<_>>()
+				})
+				.unwrap_or_default();
+			match contents[generic.byte_range()].rsplit('.').next()? {
+				"list" | "set" | "frozenset" => Some(Type::List(match arguments.first() {
+					Some(element) => ListElement::Occupied(*element),
+					None => ListElement::Vacant,
+				})),
+				"Iterable" | "Iterator" | "Sequence" => Some(Type::Iterable(arguments.first().copied())),
+				"dict" if arguments.len() == 2 => Some(Type::Dict(arguments[0], arguments[1])),
+				"tuple" => Some(Type::Tuple(arguments)),
+				"Optional" => arguments.first().map(|inner| _TR!(*inner).clone()),
+				_ => None,
+			}
+		}
+		_ => None,
+	}
+}
+
+fn is_method_of_class(node: Node) -> bool {
+	let owner = match node.parent() {
+		Some(parent) if parent.kind() == "decorated_definition" => parent.parent(),
+		parent => parent,
+	};
+	owner.is_some_and(|block| {
+		block.kind() == "block" && block.parent().is_some_and(|parent| parent.kind() == "class_definition")
+	})
+}
+
+fn model_name_of_class<'node>(class: Node<'node>, contents: &str) -> Option<Node<'node>> {
+	let body = class.child_by_field_name("body")?;
+	body.named_children(&mut body.walk())
+		.filter_map(|statement| dig!(statement, assignment))
+		.find_map(|assignment| {
+			let name = assignment.python_nth_named_child::<0>()?;
+			if !matches!(&contents[name.byte_range()], "_name" | "_inherit") {
+				return None;
+			}
+			let value = assignment.child_by_field_name("right")?;
+			match value.kind() {
+				"string" => Some(value),
+				"list" => dig!(value, string),
+				_ => None,
+			}
+		})
+}
+
+fn deepest_node_at<'node>(node: Node<'node>, offset: usize) -> Node<'node> {
+	let mut deepest = node;
+	'descend: loop {
+		for child in deepest.named_children(&mut deepest.walk()) {
+			if child.byte_range().contains_end(offset) {
+				deepest = child;
+				continue 'descend;
+			}
+		}
+		return deepest;
+	}
+}
+
+pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Box<[FunctionParam]>> {
+	// python parameters can be delineated by three separators:
+	// - parameters before `/` are positional only (`positional_separator`)
+	// - parameters between `/` and `*` can be either positional or named
+	// - a catch-all positional `*args` (`keyword_separator` or `list_splat_pattern`)
+	// - parameters after `*` and before `**` are named (`default_parameter`)
+	// - a catch-all named `**kwargs` (`dictionary_splat_pattern` only)
+	let params = function.child_by_field_name("parameters")?;
+	let mut cursor = params.walk();
+	Some(
+		params
+			.named_children(&mut cursor)
+			.skip(1)
+			.filter_map(|param| {
+				Some(match param.kind() {
+					"identifier" => FunctionParam::Param(ImStr::from(&contents[param.byte_range()])),
+					"positional_separator" => FunctionParam::PosEnd,
+					"keyword_separator" => FunctionParam::EitherEnd(None),
+					"list_splat_pattern" => FunctionParam::EitherEnd(Some(ImStr::from(
+						&contents[param.python_nth_named_child::<0>()?.byte_range()],
+					))),
+					"dictionary_splat_pattern" => FunctionParam::Kwargs("kwargs".into()),
+					"default_parameter" => {
+						let name = param.python_nth_named_child::<0>()?;
+						FunctionParam::Named(ImStr::from(&contents[name.byte_range()]))
+					}
+					_ => return None,
+				})
+			})
+			.collect(),
+	)
+}
+
 pub fn determine_scope<'out, 'node>(
 	node: Node<'node>,
 	contents: &'out str,
 	offset: usize,
 ) -> Option<(Option<Node<'node>>, Node<'node>, &'out str)> {
-	let query = FieldCompletion::query();
-	let mut self_type = None;
-	let mut self_param = None;
-	let mut fn_scope = None;
-	let mut cursor = QueryCursor::new();
-	let mut matches = cursor.matches(query, node, contents.as_bytes());
-	'scoping: while let Some(match_) = matches.next() {
-		// @class
-		let class = match_.captures.first()?;
-		if !class.node.byte_range().contains_end(offset) {
-			continue;
-		}
-		for capture in match_.captures {
-			match FieldCompletion::from(capture.index) {
-				Some(FieldCompletion::Name) => {
-					if self_type.is_none() {
-						self_type = Some(capture.node);
-					}
-				}
-				Some(FieldCompletion::SelfParam) => {
-					self_param = Some(capture.node);
-				}
-				Some(FieldCompletion::Scope) => {
-					if !capture.node.byte_range().contains_end(offset) {
-						continue 'scoping;
-					}
-					fn_scope = Some(capture.node);
-				}
-				None => {}
-			}
-		}
-		if fn_scope.is_some() {
-			break;
-		}
+	let mut fn_scope = deepest_node_at(node, offset);
+	while !(fn_scope.kind() == "function_definition" && is_method_of_class(fn_scope)) {
+		fn_scope = fn_scope.parent()?;
 	}
-	let fn_scope = fn_scope?;
-	let self_param = &contents[self_param?.byte_range()];
-	Some((self_type, fn_scope, self_param))
+
+	let self_param = dig!(fn_scope, :parameters.identifier)?;
+	let mut class = fn_scope.parent()?;
+	while class.kind() != "class_definition" {
+		class = class.parent()?;
+	}
+
+	Some((
+		model_name_of_class(class, contents),
+		fn_scope,
+		&contents[self_param.byte_range()],
+	))
 }
 
 #[cfg(test)]
 mod tests {
+
 	use pretty_assertions::assert_eq;
 	use ropey::Rope;
 	use tower_lsp_server::ls_types::Position;
-	use tree_sitter::{QueryCursor, StreamingIterator, StreamingIteratorMut};
 
-	use crate::analyze::{FieldCompletion, Type, type_cache};
+	use crate::analyze::{DictKey, Type, type_cache};
 	use crate::index::_I;
-	use crate::utils::{ByteOffset, acc_vec, python_parser, rope_conv};
+	use crate::utils::{ByteOffset, python_parser, rope_conv};
 	use crate::{index::Index, test_utils::cases::foo::prepare_foo_index};
-
-	#[test]
-	fn test_field_completion() {
-		let mut parser = python_parser();
-		let contents = br#"
-class Foo(models.AbstractModel):
-	_name = 'foo'
-	_description = 'What?'
-	_inherit = 'inherit_foo'
-	foo = fields.Char(related='related')
-	@api.depends('mapped')
-	def foo(self):
-		pass
-"#;
-		let ast = parser.parse(&contents[..], None).unwrap();
-		let query = FieldCompletion::query();
-		let mut cursor = QueryCursor::new();
-		let actual = cursor
-			.matches(query, ast.root_node(), &contents[..])
-			.map(|match_| {
-				match_
-					.captures
-					.iter()
-					.map(|capture| FieldCompletion::from(capture.index))
-					.collect::<Vec<_>>()
-			})
-			.fold_mut(vec![], acc_vec);
-		// Allow nested patterns
-		let actual = actual.iter().map(Vec::as_slice).collect::<Vec<_>>();
-		use FieldCompletion as T;
-		assert!(
-			matches!(
-				&actual[..],
-				[
-					[None, None, Some(T::Name), Some(T::Scope), Some(T::SelfParam)],
-					[None, None, Some(T::Name), Some(T::Scope), Some(T::SelfParam)]
-				]
-			),
-			"{actual:?}"
-		)
-	}
 
 	#[test]
 	fn test_determine_scope() {
@@ -2493,6 +2563,29 @@ class Foo(models.Model):
 		assert_eq!(
 			index.eval_method_rtype(_I("test").into(), _I("quux"), None),
 			Some(type_cache().get_or_intern(Type::Model("foo".into())))
+		);
+	}
+
+	#[test]
+	fn test_scope_prep() {
+		let index = Index {
+			models: prepare_foo_index(),
+			..Default::default()
+		};
+
+		let test_identity_ret = index
+			.eval_method_rtype(_I("test_identity").into(), _I("quux"), None)
+			.unwrap();
+		let Type::DictBag(props) = _TR!(test_identity_ret) else {
+			panic!("not a DictBag!");
+		};
+
+		assert_eq!(
+			props.splay(),
+			[
+				(DictKey::String("int".into()), _T!(Type::Value)), // intentional, we aren't saving the default exprs yet
+				(DictKey::String("self".into()), _T!(Type::Model("quux".into()))),
+			],
 		)
 	}
 }

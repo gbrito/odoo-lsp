@@ -83,7 +83,7 @@ use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
 
 use odoo_lsp::backend::Backend;
 use odoo_lsp::index::Interner;
-use odoo_lsp::utils::CatchPanic;
+use odoo_lsp::utils::{CatchPanic, Spawn};
 
 mod cli;
 
@@ -97,10 +97,11 @@ fn main() {
 	let args = std::env::args().collect::<Vec<_>>();
 	let args = parse_args_and_init_logger(&args);
 
-	let mut threads = args.threads.unwrap_or(4);
+	// at least 4 threads for decent performance
+	let mut threads = args.threads.unwrap_or(2);
 	match std::thread::available_parallelism() {
 		Ok(value) if value.get() <= 4 => {
-			threads = 1usize.max(threads / 2);
+			threads = 2usize.max(threads / 2);
 		}
 		_ => {}
 	}
@@ -134,10 +135,11 @@ fn main() {
 
 		let service = tower::ServiceBuilder::new()
 			.layer(tower::timeout::TimeoutLayer::new(Duration::from_secs(30)))
+			.layer_fn(Spawn)
 			.layer_fn(CatchPanic)
 			.service(service);
 		Server::new(stdin, stdout, socket)
-			.concurrency_level(2)
+			.concurrency_level(if threads == 1 { 1 } else { 2 })
 			.serve(service)
 			.await;
 	})
@@ -161,6 +163,7 @@ fn parse_args_and_init_logger(args: &[String]) -> cli::Args<'_> {
 		.with_writer(std::io::stderr)
 		.with_file(true)
 		.with_line_number(true)
+		.with_ansi(false)
 		.with_target(true);
 
 	match args.log_format {

@@ -178,7 +178,10 @@ fn validate_field(ctx: &mut ValidationContext<'_>, node: &Node, parent_model: Op
 				}
 			}
 			_ => {
-				if !VALID_FIELD_TYPES.contains(&type_value) {
+				// Like the schema validation, stay quiet while the value is still a prefix of a
+				// valid one (the user may be mid-typing); only flag definitively wrong values.
+				let maybe_typing = VALID_FIELD_TYPES.iter().any(|valid| valid.starts_with(type_value));
+				if !VALID_FIELD_TYPES.contains(&type_value) && !maybe_typing {
 					if let Some(range) = attribute_value_range(node, "type") {
 						ctx.add_diagnostic(XmlDiagnosticCode::FieldInvalidType, range);
 					}

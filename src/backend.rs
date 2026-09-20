@@ -24,7 +24,9 @@ use crate::analyze::{Scope, Type, TypeId, type_cache};
 use crate::prelude::*;
 
 use crate::component::{Prop, PropDescriptor};
-use crate::config::{CompletionsConfig, Config, DiagnosticsConfig, ModuleConfig, ReferencesConfig};
+use crate::config::{
+	CompletionsConfig, Config, DiagnosticsConfig, ModuleConfig, ReferencesConfig, XmlConfig,
+};
 use crate::index::{Component, Index, ModuleName, RecordId, Symbol, SymbolSet};
 use crate::model::{Field, FieldKind, Method, ModelEntry, ModelLocation, ModelName, PropertyKind};
 use crate::python::top_level_stmt;
@@ -42,8 +44,7 @@ pub struct Backend {
 #[derive(SmartDefault)]
 pub struct BackendInner {
 	/// fs path -> rope, diagnostics etc.
-	#[default(_code = "DashMap::with_shard_amount(4)")]
-	pub document_map: DashMap<String, Document>,
+	pub documents: Documents,
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub record_ranges: DashMap<String, Box<[ByteRange]>>,
 	#[default(_code = "DashMap::with_shard_amount(4)")]
@@ -61,6 +62,7 @@ pub struct Workspace {
 	// pub symbols: SymbolsConfig,
 	pub completions: CompletionsConfig,
 	pub references: ReferencesConfig,
+	pub xml: XmlConfig,
 }
 
 #[derive(SmartDefault)]
@@ -73,6 +75,9 @@ pub struct BackendConfig {
 	pub references_limit: AtomicUsize,
 	/// Diagnostics configuration (thread-safe for concurrent access).
 	pub diagnostics: std::sync::RwLock<DiagnosticsConfig>,
+	/// Whether the built-in RELAX NG schema assistance is enabled globally.
+	#[default(true.into())]
+	pub xml_schema_completions: AtomicBool,
 }
 
 #[derive(Deref, DerefMut, SmartDefault, Debug)]
@@ -221,6 +226,100 @@ impl Document {
 	}
 }
 
+/// `fs path -> `[`Document`]. A newtype over [`DashMap`] so shard access can offer the
+/// contention-tolerant [`await_document`](DocumentMap::await_document) reader.
+#[derive(Deref, DerefMut)]
+pub struct Documents(DashMap<String, Document>);
+
+impl Default for Documents {
+	fn default() -> Self {
+		Self(DashMap::with_shard_amount(4))
+	}
+}
+
+impl Documents {
+	/// Shadows [`DashMap::try_get_mut`] for synchronous callers: tolerates short contention from
+	/// parallel request handlers, and only reports `Locked` for a lock that stays held.
+	/// Async callers should prefer [`get_mut_blocking`](Self::get_mut_blocking).
+	pub fn try_get_mut(
+		&self,
+		key: &str,
+	) -> dashmap::try_result::TryResult<dashmap::mapref::one::RefMut<'_, String, Document>> {
+		crate::utils::ride_out_contention(|| self.0.try_get_mut(key))
+	}
+
+	/// Backstop for [`await_document`](Self::await_document): if a document shard stays locked
+	/// this long, treat it as a genuine deadlock rather than transient contention and panic.
+	const LOCK_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+
+	/// Reads a document out of the map, retrying with a short async backoff while its shard is
+	/// [`TryResult::Locked`](dashmap::try_result::TryResult::Locked) by another handler.
+	///
+	/// Since request handlers now run in parallel ([`Spawn`](crate::utils::Spawn)), two handlers
+	/// touching the same document race on its shard; a plain `get`/`try_get().expect("deadlock")`
+	/// would either wedge a worker thread or panic on that transient contention, dropping the
+	/// in-flight edit/request. None of the handlers hold a document guard across an `.await`, so
+	/// waiting out the (sub-millisecond) critical section is safe. A genuine deadlock is still
+	/// surfaced via the [`LOCK_TIMEOUT`](Self::LOCK_TIMEOUT) panic.
+	pub async fn get_blocking(&self, key: &str, ctx: &str) -> Option<dashmap::mapref::one::Ref<'_, String, Document>> {
+		use dashmap::try_result::TryResult;
+		let fut = async {
+			loop {
+				match self.0.try_get(key) {
+					TryResult::Present(document) => break Some(document),
+					TryResult::Absent => break None,
+					TryResult::Locked => tokio::time::sleep(core::time::Duration::from_millis(1)).await,
+				}
+			}
+		};
+		match tokio::time::timeout(Self::LOCK_TIMEOUT, fut).await {
+			Ok(result) => result,
+			Err(_) => panic!("{ctx} deadlock"),
+		}
+	}
+
+	/// Upper bound for [`await_registered`](Self::await_registered).
+	const REGISTRATION_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(2);
+
+	/// Waits, for a bounded time, until `did_open` has registered the document `key`.
+	///
+	/// Gives up silently: the document may legitimately never show up (e.g. an unsupported
+	/// language), and callers already handle a missing document.
+	pub async fn await_registered(&self, key: &str) {
+		let start = std::time::Instant::now();
+		while !self.0.contains_key(key) && start.elapsed() < Self::REGISTRATION_TIMEOUT {
+			tokio::time::sleep(core::time::Duration::from_millis(2)).await;
+		}
+	}
+
+	/// Write counterpart of [`get_blocking`](Self::get_blocking).
+	///
+	/// A writer contends with every handler that is merely *reading* the document, and those can
+	/// hold their guard for hundreds of milliseconds (e.g. while populating a large model), so
+	/// `try_get_mut().expect("deadlock")` panics on real projects: a dropped `did_change` desyncs
+	/// the buffer, a dropped `diagnostic` leaves the editor without diagnostics.
+	pub async fn get_mut_blocking(
+		&self,
+		key: &str,
+		ctx: &str,
+	) -> Option<dashmap::mapref::one::RefMut<'_, String, Document>> {
+		use dashmap::try_result::TryResult;
+		let fut = async {
+			loop {
+				match self.0.try_get_mut(key) {
+					TryResult::Present(document) => break Some(document),
+					TryResult::Absent => break None,
+					TryResult::Locked => tokio::time::sleep(core::time::Duration::from_millis(1)).await,
+				}
+			}
+		};
+		match tokio::time::timeout(Self::LOCK_TIMEOUT, fut).await {
+			Ok(result) => result,
+			Err(_) => panic!("{ctx} deadlock"),
+		}
+	}
+}
+
 /// Data provided by completion providers to be consumed by `completion_resolve`
 #[derive(Serialize, Deserialize)]
 pub struct CompletionData {
@@ -320,8 +419,9 @@ impl Backend {
 			let blocker;
 			{
 				let mut document = self
-					.document_map
-					.get_mut(params.uri.path().as_str())
+					.documents
+					.try_get_mut(params.uri.path().as_str())
+					.expect(format_loc!("deadlock"))
 					.expect(format_loc!("(on_change) did not build document"));
 				blocker = document.setup.clone();
 				match &params.text {
@@ -341,18 +441,20 @@ impl Backend {
 			}
 
 			let _blocker = if params.open {
-				// Hold the blocker while loading modules
-				let b = blocker.block(loc!());
+				// Hold the blocker while loading modules. `block_wait` acquires atomically,
+				// serialising concurrent `on_change`s for the same document instead of
+				// panicking in `block` when the per-document lock is already held.
+				let b = blocker.acquire(loc!()).await;
 				self.index.load_modules_for_document(/*blocker.clone(),*/ &path).await;
 				b
 			} else {
-				blocker.block(loc!())
+				blocker.acquire(loc!()).await
 			};
 		};
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
-				let mut document = self.document_map.get_mut(params.uri.path().as_str()).unwrap();
+				let mut document = self.documents.get_mut(params.uri.path().as_str()).unwrap();
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
 				if eager_diagnostics {
 					let file_path = uri_to_path(&params.uri)?;
@@ -368,6 +470,15 @@ impl Backend {
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
 				self.update_xml(root, &params.text, &params.uri, slice, false)?;
+				if eager_diagnostics {
+					let file_path = params.uri.to_file_path().unwrap();
+					let mut diagnostics = vec![];
+					self.diagnose_xml(&file_path, slice, &mut diagnostics);
+					self.documents
+						.get_mut(params.uri.path().as_str())
+						.unwrap()
+						.diagnostics_cache = diagnostics;
+				}
 			}
 			(Some((_, "js")), _) | (_, Some(Language::Javascript)) => {
 				self.on_change_js(&params.text, &params.uri, slice, params.old_rope)?;
@@ -378,7 +489,7 @@ impl Backend {
 		if eager_diagnostics {
 			let client = self.client.clone();
 			let diagnostics = {
-				self.document_map
+				self.documents
 					.get(params.uri.path().as_str())
 					.unwrap()
 					.diagnostics_cache
@@ -681,12 +792,16 @@ impl Backend {
 			module,
 			completions,
 			diagnostics,
+			xml,
 		} = config;
 
 		let Some(root) = root else {
 			warn!("TODO: discarding project config for `module`: {:?}", module);
 			if let Some(limit) = completions.and_then(|c| c.limit) {
 				self.project_config.completions_limit.store(limit, Relaxed);
+			}
+			if let Some(enabled) = xml.and_then(|x| x.schema_completions) {
+				self.project_config.xml_schema_completions.store(enabled, Relaxed);
 			}
 			if let Some(limit) = references.and_then(|c| c.limit) {
 				self.project_config.references_limit.store(limit, Relaxed);
@@ -711,6 +826,7 @@ impl Backend {
 			// symbols: symbols.unwrap_or_default(),
 			references: references.unwrap_or_default(),
 			completions: completions.unwrap_or_default(),
+			xml: xml.unwrap_or_default(),
 		};
 
 		// Update global diagnostics config
@@ -782,7 +898,7 @@ impl Backend {
 	) -> tower_lsp_server::jsonrpc::Result<Option<String>> {
 		let uri = &params.text_document.uri;
 		let rope = {
-			let document = some!(self.document_map.get(uri.path().as_str()));
+			let document = some!(self.documents.get(uri.path().as_str()));
 			document.rope.clone()
 		};
 		let file_path = uri.to_file_path().unwrap();
@@ -982,8 +1098,11 @@ impl Index {
 			let mut new_text = label.to_string();
 			let mut insert_text_format = None;
 			if !in_string && matches!(kind, PropertyKind::Method) {
-				// TODO: Change the snippet format when the method has no args
-				new_text += "(${1:})$0";
+				let takes_no_arguments = _G(&label)
+					.zip(model_entry.methods.as_ref())
+					.and_then(|(key, methods)| methods.get(&Symbol::<Method>::from(key)))
+					.is_some_and(|method| matches!(method.arguments.as_deref(), Some([])));
+				new_text += if takes_no_arguments { "()$0" } else { "(${1:})$0" };
 				insert_text_format = Some(InsertTextFormat::SNIPPET);
 			}
 			let lsp_kind;
@@ -1570,6 +1689,7 @@ impl Index {
 			range,
 		})
 	}
+	#[instrument(skip_all, fields(property, model))]
 	pub fn jump_def_property_name(&self, property: &str, model: &str) -> anyhow::Result<Option<Location>> {
 		let model_key = _I(model);
 		let entry = some!(self.models.populate_properties(model_key.into(), &[]));
@@ -1583,12 +1703,41 @@ impl Index {
 		{
 			Ok(Some(some!(method.locations.first()).deref().clone().into()))
 		} else {
+			warn!(
+				has_fields = entry.fields.is_some(),
+				has_methods = entry.methods.is_some(),
+				"{model}::{property} was not in either fields nor methods;"
+			);
 			Ok(None)
 		}
 	}
 	pub fn jump_def_action_tag(&self, tag: &str) -> anyhow::Result<Option<Location>> {
 		let field = some!(self.actions.get(tag.as_bytes()));
 		Ok(Some(field.value().clone().into()))
+	}
+	pub fn jump_def_config_parameter(&self, key: &str) -> anyhow::Result<Option<Location>> {
+		let locations = some!(self.config_parameters.get(key.as_bytes()));
+		Ok(locations.value().first().map(|loc| loc.clone().into()))
+	}
+	pub fn config_parameter_references(&self, key: &str) -> anyhow::Result<Option<Vec<Location>>> {
+		let locations = some!(self.config_parameters.get(key.as_bytes()));
+		Ok(Some(locations.value().iter().map(|loc| loc.clone().into()).collect()))
+	}
+	pub fn hover_config_parameter(&self, key: &str, range: Option<Range>) -> anyhow::Result<Option<Hover>> {
+		let locations = some!(self.config_parameters.get(key.as_bytes()));
+		let module = (locations.value().first()).and_then(|loc| self.find_module_of(&loc.path.to_path()));
+		let value = fomat!(
+			"```\n"
+			"(ir.config_parameter) " (key) "\n"
+			"```"
+			if let Some(module) = module {
+				"\n*Defined in:* `" (_R(module)) "`"
+			}
+		);
+		Ok(Some(Hover {
+			contents: HoverContents::Scalar(MarkedString::String(value)),
+			range,
+		}))
 	}
 	#[instrument(level = "trace", skip(self), ret)]
 	pub fn hover_model(
@@ -1659,6 +1808,30 @@ impl Index {
 			})
 		});
 		items.extend(completions);
+		Ok(())
+	}
+	pub fn complete_config_parameter(
+		&self,
+		needle: &str,
+		range: ByteRange,
+		rope: RopeSlice<'_>,
+		items: &mut MaxVec<CompletionItem>,
+	) -> anyhow::Result<()> {
+		let range = rope_conv(range, rope);
+		let mut keys = (self.config_parameters.iter())
+			.filter(|entry| entry.key().starts_with(needle))
+			.map(|entry| entry.key().to_string())
+			.collect::<Vec<_>>();
+		keys.sort();
+		items.extend(keys.into_iter().map(|key| CompletionItem {
+			text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+				range,
+				new_text: key.clone(),
+			})),
+			label: key,
+			kind: Some(CompletionItemKind::CONSTANT),
+			..Default::default()
+		}));
 		Ok(())
 	}
 	pub fn hover_component(&self, name: &str, range: Option<Range>) -> Option<Hover> {

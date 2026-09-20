@@ -18,7 +18,7 @@ use crate::component::{ComponentTemplate, PropType};
 use crate::index::Index;
 use crate::model::{Field, FieldKind, ModelName, PropertyKind};
 use crate::python::PyCompletions;
-use crate::record::Record;
+use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
 use crate::{ImStr, errloc, format_loc, some, utils::*};
 use crate::{backend::Backend, backend::Text};
@@ -28,6 +28,65 @@ pub mod validation;
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod schema;
+
+/// Turn RNG schema completions for the record-relative `slice` into an LSP
+/// response, mapping ranges back to document coordinates via `relative_offset`.
+fn schema_completions(
+	slice: &str,
+	offset_at_cursor: usize,
+	relative_offset: usize,
+	rope: RopeSlice<'_>,
+	limit: usize,
+) -> Option<CompletionResponse> {
+	let items = schema::completions(slice, offset_at_cursor);
+	if items.is_empty() {
+		return None;
+	}
+	let mut out = MaxVec::new(limit);
+	out.extend(items.into_iter().map(|item| {
+		let range = rope_conv(item.range.map_unit(|unit| ByteOffset(unit + relative_offset)), rope);
+		let kind = match item.kind {
+			schema::SchemaKind::Element => CompletionItemKind::CONSTRUCTOR,
+			schema::SchemaKind::Attribute => CompletionItemKind::FIELD,
+			schema::SchemaKind::Value => CompletionItemKind::ENUM_MEMBER,
+		};
+		CompletionItem {
+			text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+				range,
+				new_text: item.insert,
+			})),
+			insert_text_format: item.snippet.then_some(InsertTextFormat::SNIPPET),
+			label: item.label,
+			kind: Some(kind),
+			documentation: item.doc.map(|value| {
+				Documentation::MarkupContent(MarkupContent {
+					kind: MarkupKind::Markdown,
+					value,
+				})
+			}),
+			..Default::default()
+		}
+	}));
+	Some(CompletionResponse::List(CompletionList {
+		is_incomplete: !out.has_space(),
+		items: out.into_inner(),
+	}))
+}
+
+/// Hover documentation for the schema element/attribute name under the cursor.
+fn schema_hover(slice: &str, offset_at_cursor: usize, relative_offset: usize, rope: RopeSlice<'_>) -> Option<Hover> {
+	let (doc, range) = schema::hover(slice, offset_at_cursor)?;
+	let range = rope_conv(range.map_unit(|unit| ByteOffset(unit + relative_offset)), rope);
+	Some(Hover {
+		range: Some(range),
+		contents: HoverContents::Markup(MarkupContent {
+			kind: MarkupKind::Markdown,
+			value: doc,
+		}),
+	})
+}
 
 /// All Odoo action model types that can be referenced in menuitem action attributes
 const ACTION_MODELS: &[&str] = &[
@@ -72,6 +131,8 @@ enum RefKind<'a> {
 	Widget,
 	/// `<field name="tag">..</field>`
 	ActionTag,
+	/// `<record model="ir.config_parameter"><field name="key">..</field></record>`
+	ConfigParameterKey,
 }
 
 enum Tag<'a> {
@@ -117,6 +178,7 @@ impl Backend {
 			None
 		};
 		let path_uri = PathSymbol::strip_root(root, &path);
+		let mut config_parameters = vec![];
 		loop {
 			match reader.next() {
 				Some(Ok(Token::ElementStart { local, span, .. })) => {
@@ -158,6 +220,9 @@ impl Backend {
 						};
 						let range = rope_conv(record.location.range, rope);
 						record_ranges.push(range);
+						if let Some(RecordMetadata::ConfigParameterKey { key, location }) = &metadata {
+							config_parameters.push((key.clone(), location.clone()));
+						}
 						self.index.records.insert(
 							_I(record.qualified_id()).into(),
 							record,
@@ -175,6 +240,17 @@ impl Backend {
 								.into_iter()
 								.map(|entry| rope_conv(entry.template.location.unwrap().range, rope)),
 						);
+					} else if local.as_str() == "function" {
+						for (record, metadata) in
+							Record::from_update_xmlids(current_module, path_uri, &mut reader, rope)
+						{
+							self.index.records.insert(
+								_I(record.qualified_id()).into(),
+								record,
+								metadata,
+								record_prefix.as_deref_mut(),
+							);
+						}
 					}
 				}
 				None => break,
@@ -185,6 +261,10 @@ impl Backend {
 				_ => {}
 			}
 		}
+		if did_save {
+			self.index.remove_config_parameters_of_path(path_uri);
+			self.index.insert_config_parameters(config_parameters);
+		}
 		self.record_ranges
 			.insert(uri.path().as_str().to_string(), record_ranges.into_boxed_slice());
 		Ok(())
@@ -193,6 +273,7 @@ impl Backend {
 	/// - `slice` spans the record range that contains the cursor.
 	/// - `offset_at_cursor` is `position` relative to the start of the slice.
 	/// - `relative_offset` is the offset of the entire slice relative to the start of the rope.
+	#[instrument(skip_all)]
 	pub(crate) fn record_slice<'rope>(
 		&self,
 		rope: RopeSlice<'rope>,
@@ -213,16 +294,12 @@ impl Backend {
 				Ordering::Equal
 			}
 		}) else {
-			debug!("(record_slice) fall back to full slice");
+			debug!("fall back to full slice");
 			// let slice = Cow::from(rope.slice(..));
 			return Ok((rope.slice(..), offset_at_cursor, 0));
 		};
 		let record_range = &ranges.value()[record];
-		debug!(
-			"(record_slice) found {:?}, cursor={:?}",
-			record_range.erase(),
-			offset_at_cursor
-		);
+		trace!("found {:?}, cursor={:?}", record_range.erase(), offset_at_cursor);
 		let relative_offset = record_range.start.0;
 		offset_at_cursor.0 = offset_at_cursor.0.saturating_sub(relative_offset);
 
@@ -233,13 +310,149 @@ impl Backend {
 	pub fn did_save_xml(&self, uri: Uri, root: Spur) -> anyhow::Result<()> {
 		let rope = {
 			let document = self
-				.document_map
+				.documents
 				.get(uri.path().as_str())
 				.ok_or_else(|| errloc!("(did_save) did not build document"))?;
 			document.rope.clone()
 		};
 		self.update_xml(root, &Text::Delta(vec![]), &uri, rope.slice(..), true)?;
 		Ok(())
+	}
+	/// Gathers every XML diagnostic for `path`: references into non-depended modules,
+	/// schema (RNG) validation and structural/streaming validation.
+	pub fn diagnose_xml(&self, path: &Path, rope: RopeSlice<'_>, diagnostics: &mut Vec<Diagnostic>) {
+		self.index.diagnose_xml_dependencies(path, rope, diagnostics);
+		let text = Cow::from(rope);
+
+		let schema_start = diagnostics.len();
+		self.diagnose_xml_schema(path, &text, rope, diagnostics);
+
+		// Structural and streaming validation, configurable via the `diagnostics` config section.
+		// It overlaps with the schema on a few checks (required attributes, unknown children,
+		// enumerated values); where both flag the same construct, keep the schema's verdict only.
+		let structural = self.diagnose_xml_structure(&text, rope, self.index.find_module_of(path));
+		let overlaps = |a: &Range, b: &Range| a.start <= b.end && b.start <= a.end;
+		let structural = structural
+			.into_iter()
+			.filter(|diag| {
+				!diagnostics[schema_start..]
+					.iter()
+					.any(|schema| overlaps(&schema.range, &diag.range))
+			})
+			.collect::<Vec<_>>();
+		diagnostics.extend(structural);
+		diagnostics.sort_by_key(|diag| (diag.range.start.line, diag.range.start.character));
+	}
+	/// Schema (RNG) validation: flag elements missing a mandatory attribute,
+	/// child elements the grammar disallows under their parent, and attribute
+	/// values outside a closed enumeration. Best-effort — bails on the first XML
+	/// parse error, and is a no-op when the built-in schema is disabled for
+	/// `path`. All findings are conservative: anything the grammar leaves open
+	/// (wildcard children, free-form values) is never flagged.
+	fn diagnose_xml_schema(&self, path: &Path, text: &str, rope: RopeSlice<'_>, diagnostics: &mut Vec<Diagnostic>) {
+		if !self.xml_schema_enabled(path) {
+			return;
+		}
+		let mut reader = Tokenizer::from(text);
+		let warn = |diagnostics: &mut Vec<Diagnostic>, span: core::ops::Range<usize>, message: String| {
+			diagnostics.push(Diagnostic {
+				range: rope_conv(span.map_unit(ByteOffset), rope),
+				message,
+				severity: Some(DiagnosticSeverity::WARNING),
+				..Default::default()
+			});
+		};
+		/// The start tag currently being read, pending validation at its close.
+		struct Open<'a> {
+			name: &'a str,
+			/// Byte span of the `<name` token.
+			span: core::ops::Range<usize>,
+			/// Seen attributes: `(name, value, value byte span)`.
+			attrs: Vec<(&'a str, &'a str, core::ops::Range<usize>)>,
+		}
+		// Names of the ancestor elements currently open.
+		let mut stack: Vec<&str> = vec![];
+		let mut current: Option<Open> = None;
+		loop {
+			match reader.next() {
+				Some(Ok(Token::ElementStart { local, span, .. })) => {
+					let name = local.as_str();
+					// A child the enclosing element's content model forbids. Only
+					// flag elements the grammar doesn't define at all (typos): a
+					// known element in an unexpected spot is left alone, since the
+					// flattened schema can't reliably judge placement.
+					if let Some(&parent) = stack.last()
+						&& schema::is_allowed_child(parent, name) == Some(false)
+						&& schema::is_unknown_element(name)
+					{
+						warn(
+							diagnostics,
+							span.range(),
+							format!("`<{name}>` is not allowed in `<{parent}>`"),
+						);
+					}
+					current = Some(Open {
+						name,
+						span: span.range(),
+						attrs: vec![],
+					});
+				}
+				Some(Ok(Token::Attribute { local, value, .. })) => {
+					if let Some(open) = &mut current {
+						open.attrs.push((local.as_str(), value.as_str(), value.range()));
+					}
+				}
+				// `ElementEnd::Open` (`>`) and `Empty` (`/>`) both close the start
+				// tag: every attribute has been seen, so validate now.
+				Some(Ok(Token::ElementEnd { end, .. })) => match end {
+					ElementEnd::Open | ElementEnd::Empty => {
+						let opened = matches!(end, ElementEnd::Open);
+						if let Some(Open {
+							name,
+							span: name_span,
+							attrs,
+						}) = current.take()
+						{
+							for required in schema::required_attributes(name) {
+								if !attrs.iter().any(|(attr, ..)| *attr == required) {
+									warn(
+										diagnostics,
+										name_span.clone(),
+										format!("Missing required attribute `{required}` on `<{name}>`"),
+									);
+								}
+							}
+							for (attr, value, value_span) in &attrs {
+								if value.is_empty() {
+									continue;
+								}
+								// Skip values still consistent with a valid one — an
+								// exact match, or a prefix the user may be mid-typing —
+								// so only definitively wrong values are flagged.
+								if let Some(allowed) = schema::enum_values(name, attr)
+									&& !allowed.iter().any(|v| v.starts_with(*value))
+								{
+									warn(
+										diagnostics,
+										value_span.clone(),
+										format!("`{value}` is not a valid value for `{attr}` on `<{name}>`"),
+									);
+								}
+							}
+							if opened {
+								stack.push(name);
+							}
+						}
+					}
+					ElementEnd::Close(..) => {
+						stack.pop();
+					}
+				},
+				None => break,
+				Some(Err(_)) => break,
+				_ => {}
+			}
+		}
 	}
 	pub fn xml_completions(
 		&self,
@@ -257,14 +470,36 @@ impl Backend {
 			.find_workspace_of(&path, |_, ws| ws.completions.limit)
 			.unwrap_or_else(|| self.project_config.completions_limit.load(Relaxed));
 
-		self.index.xml_completions(
+		if let Some(response) = self.index.xml_completions(
 			&path,
 			completions_limit,
 			rope,
 			offset_at_cursor,
 			relative_offset,
 			&mut reader,
-		)
+		)? {
+			return Ok(Some(response));
+		}
+		if !self.xml_schema_enabled(&path) {
+			return Ok(None);
+		}
+		// Fall back to schema (RNG) based element/attribute completions where the
+		// semantic analyzer had nothing to offer.
+		Ok(schema_completions(
+			slice_str.as_ref(),
+			offset_at_cursor.0,
+			relative_offset,
+			rope,
+			completions_limit,
+		))
+	}
+	/// Whether the built-in RELAX NG schema assistance is enabled for `path`,
+	/// preferring the innermost workspace setting and falling back to the global
+	/// default.
+	fn xml_schema_enabled(&self, path: &Path) -> bool {
+		self.workspaces
+			.find_workspace_of(path, |_, ws| ws.xml.schema_completions)
+			.unwrap_or_else(|| self.project_config.xml_schema_completions.load(Relaxed))
 	}
 	pub fn xml_is_cursor_in_text(&self, uri: &Uri, position: Position, rope: RopeSlice<'_>) -> anyhow::Result<bool> {
 		let (slice, ByteOffset(offset_at_cursor), _) = self.record_slice(rope, uri, position)?;
@@ -366,6 +601,7 @@ impl Backend {
 			}
 			Some(RefKind::Widget) => self.index.jump_def_widget(needle),
 			Some(RefKind::ActionTag) => self.index.jump_def_action_tag(needle),
+			Some(RefKind::ConfigParameterKey) => self.index.jump_def_config_parameter(needle),
 			None => Ok(None),
 		}
 	}
@@ -396,6 +632,7 @@ impl Backend {
 			Some(RefKind::Ref(_)) | Some(RefKind::Id) => self.record_references(&path, cursor_value, current_module),
 			Some(RefKind::TInherit) | Some(RefKind::TCall) => self.index.template_references(cursor_value, true),
 			Some(RefKind::TName) => self.index.template_references(cursor_value, false),
+			Some(RefKind::ConfigParameterKey) => self.index.config_parameter_references(cursor_value),
 			Some(RefKind::PyExpr(_))
 			| Some(RefKind::PropertyName(_))
 			| Some(RefKind::MethodName(_))
@@ -471,6 +708,7 @@ impl Backend {
 			| Some(RefKind::Component)
 			| Some(RefKind::Widget)
 			| Some(RefKind::ActionTag)
+			| Some(RefKind::ConfigParameterKey)
 			| None => Ok(None),
 		}
 	}
@@ -490,7 +728,19 @@ impl Backend {
 			arch_model: _,
 		} = self.index.gather_refs(offset_at_cursor, &mut reader, slice)?;
 
-		let (mut needle, ref_range) = some!(ref_at_cursor);
+		let Some((mut needle, ref_range)) = ref_at_cursor else {
+			// No semantic ref at the cursor — try schema (RNG) documentation for
+			// the element/attribute name under it, unless the user disabled it.
+			if !self.xml_schema_enabled(&path) {
+				return Ok(None);
+			}
+			return Ok(schema_hover(
+				slice_str.as_ref(),
+				offset_at_cursor.0,
+				relative_offset,
+				rope,
+			));
+		};
 
 		let mut lsp_range = Some(rope_conv(
 			ref_range.clone().map_unit(|unit| ByteOffset(unit + relative_offset)),
@@ -571,6 +821,7 @@ impl Backend {
 				}))
 			}
 			Some(RefKind::Component) => Ok(self.index.hover_component(needle, lsp_range)),
+			Some(RefKind::ConfigParameterKey) => self.index.hover_config_parameter(needle, lsp_range),
 			Some(RefKind::PropOf(component_key)) => {
 				if let Some((handler, _)) = needle.split_once('.') {
 					// accept handler.bind syntax as well
@@ -773,7 +1024,7 @@ impl Backend {
 	/// 2. Streaming validation using xmlparser (validates groups attributes and ir.rule model_id references)
 	///
 	/// The structural validation is configurable via `diagnostics` config section.
-	pub fn diagnose_xml(
+	pub fn diagnose_xml_structure(
 		&self,
 		contents: &str,
 		rope: RopeSlice<'_>,
@@ -1139,7 +1390,6 @@ impl Backend {
 	) -> Option<InlayHint> {
 		let model_key = _G(model)?;
 		let entry = self.index.models.populate_properties(model_key.into(), &[])?;
-		let entry = entry.downgrade();
 		let fields = entry.fields.as_ref()?;
 
 		let field_key = _G(field_name)?;
@@ -1198,6 +1448,44 @@ impl Backend {
 }
 
 impl Index {
+	pub fn diagnose_xml_dependencies(&self, path: &Path, rope: RopeSlice<'_>, diagnostics: &mut Vec<Diagnostic>) {
+		let Some(module) = self.find_module_of(path) else {
+			return;
+		};
+		let text = Cow::from(rope);
+		let mut reader = Tokenizer::from(text.as_ref());
+		while let Some(Ok(token)) = reader.next() {
+			let Token::Attribute { local, value, .. } = token else {
+				continue;
+			};
+			let attribute = local.as_str();
+			let references = match attribute {
+				"groups" => csv_entries(value.as_str(), value.range().start).collect::<Vec<_>>(),
+				"ref" | "parent" | "action" | "inherit_id" | "t-call" | "t-inherit" => {
+					vec![(value.as_str(), value.range())]
+				}
+				_ => continue,
+			};
+			let owner_of = |needle: &str| match attribute {
+				"t-call" | "t-inherit" => self.module_of_template(needle),
+				_ => self.module_of_record(needle),
+			};
+			for (needle, span) in references {
+				let Some(owner) = owner_of(needle) else {
+					continue;
+				};
+				if !self.lacks_dependency(module, owner) {
+					continue;
+				}
+				diagnostics.push(Diagnostic {
+					range: rope_conv(span.map_unit(ByteOffset), rope),
+					message: format!("`{}` is not a dependency of `{}`", _R(owner), _R(module)),
+					severity: Some(DiagnosticSeverity::WARNING),
+					..Default::default()
+				});
+			}
+		}
+	}
 	fn xml_completions<'read>(
 		&self,
 		path: &Path,
@@ -1240,7 +1528,7 @@ impl Index {
 				let model_key = some!(model_filters.first());
 				let model = some!(_G(model_key));
 				let relation = {
-					let fields = some!(self.models.populate_properties(model.into(), &[])).downgrade();
+					let fields = some!(self.models.populate_properties(model.into(), &[]));
 					let fields = some!(fields.fields.as_ref());
 					let relation = some!(_G(relation));
 					let Some(Field {
@@ -1378,7 +1666,7 @@ impl Index {
 			RefKind::ActionTag => {
 				self.complete_action_tag(/*needle/, */ replace_range, rope, &mut items)?;
 			}
-			RefKind::TName | RefKind::Component => return Ok(None),
+			RefKind::TName | RefKind::Component | RefKind::ConfigParameterKey => return Ok(None),
 		}
 
 		Ok(Some(CompletionResponse::List(CompletionList {
@@ -1410,6 +1698,9 @@ impl Index {
 		let mut expect_model_string = false;
 		let mut expect_template_string = false;
 		let mut expect_action_tag = false;
+		let mut expect_config_parameter_key = false;
+		// <record model="ir.config_parameter">
+		let mut config_parameter_record = false;
 		// <record model="ir.actions.server">
 		let mut server_action = false;
 		let mut server_action_model = None::<StrSpan>;
@@ -1427,6 +1718,7 @@ impl Index {
 			depth: u32,
 		}
 		let mut accesses: Vec<FieldAccess> = vec![];
+		let mut field_has_position = false;
 
 		for token in reader {
 			match token {
@@ -1434,6 +1726,7 @@ impl Index {
 					expect_model_string = false;
 					expect_model_id_ref = false;
 					expect_code_string = false;
+					field_has_position = false;
 					depth += 1;
 					match local.as_str() {
 						"field" => tag = Some(Tag::Field),
@@ -1494,6 +1787,10 @@ impl Index {
 							// ir.actions tag for a client action (on the `actions` registry)
 							expect_action_tag = true;
 						}
+						"name" if config_parameter_record && value.as_str() == "key" => {
+							// contents are an ir.config_parameter key
+							expect_config_parameter_key = true;
+						}
 						"name" if server_action && value.as_str() == "model_id" => {
 							// determines the evaluation model of the server action's code
 							ref_kind = Some(RefKind::Ref(value.as_str()));
@@ -1510,14 +1807,12 @@ impl Index {
 						"name" => {
 							// <field ref=.. name=.. />
 							ref_kind = Some(RefKind::Ref(value.as_str()));
-							if arch_mode {
+							if arch_mode && !field_has_position {
 								accesses.push(FieldAccess { field: value, depth });
 							}
 						}
 						"position" => {
-							// in <field name=.. position=.. />
-							// don't register as access
-							// TODO: If position comes first, this does not work.
+							field_has_position = true;
 							match accesses.last() {
 								Some(access) if depth == access.depth => {
 									accesses.pop();
@@ -1601,6 +1896,7 @@ impl Index {
 						ref_kind = Some(RefKind::Model);
 					} else {
 						server_action = value.as_str() == "ir.actions.server";
+						config_parameter_record = value.as_str() == "ir.config_parameter";
 						model_filter = Some(vec![ImStr::from(value.as_str())]);
 					}
 				}
@@ -1670,8 +1966,7 @@ impl Index {
 							ref_at_cursor = Some((value.as_str(), value.range()));
 							ref_kind = Some(RefKind::TCall);
 						}
-						// TODO: Limit cases of Python expressions
-						t_attr if t_attr.starts_with("t-") => {
+						t_attr if !template_mode && is_python_expression_attribute(t_attr) => {
 							ref_at_cursor = Some((value.as_str(), value.range()));
 							let py_offset = offset_at_cursor.saturating_sub(value.start());
 							ref_kind = Some(RefKind::PyExpr(py_offset));
@@ -1730,6 +2025,13 @@ impl Index {
 					if text.range().contains_end(offset_at_cursor) {
 						ref_at_cursor = Some((text.as_str(), text.range()));
 						ref_kind = Some(RefKind::ActionTag);
+					}
+				}
+				Ok(Token::Text { text }) if expect_config_parameter_key => {
+					expect_config_parameter_key = false;
+					if text.range().contains_end(offset_at_cursor) {
+						ref_at_cursor = Some((text.as_str(), text.range()));
+						ref_kind = Some(RefKind::ConfigParameterKey);
 					}
 				}
 				Ok(Token::Text { text }) if expect_code_string => {
@@ -1956,7 +2258,7 @@ pub fn add_xml_snippets(res: Option<CompletionResponse>) -> CompletionResponse {
 		},
 		CompletionItem {
 			kind: Some(CompletionItemKind::SNIPPET),
-			label: "res_groups".to_string(),
+			label: "res.groups".to_string(),
 			insert_text_format: Some(InsertTextFormat::SNIPPET),
 			insert_text: Some(
 				r#"
@@ -1965,6 +2267,87 @@ pub fn add_xml_snippets(res: Option<CompletionResponse>) -> CompletionResponse {
 	<field name="privilege_id" ref="$2"/>
 	<field name="implied_ids" eval="[$3]"/>
 	<field name="comment">$4</field>
+</record>"#
+					.to_string(),
+			),
+			..Default::default()
+		},
+		CompletionItem {
+			kind: Some(CompletionItemKind::SNIPPET),
+			label: "res.groups".to_string(),
+			insert_text_format: Some(InsertTextFormat::SNIPPET),
+			insert_text: Some(
+				r#"
+<div class="oe_button_box" name="button_box">
+    <button class="oe_stat_button" type="object" name="action_${1:items}">
+        <field string="${2:# Items}" name="count_$1" widget="statinfo"/>
+        $0
+    </button>
+</div>"#
+					.to_string(),
+			),
+			..Default::default()
+		},
+		CompletionItem {
+			kind: Some(CompletionItemKind::SNIPPET),
+			label: "form-view".to_string(),
+			insert_text_format: Some(InsertTextFormat::SNIPPET),
+			insert_text: Some(
+				r#"
+<record id="view_${1:model}_form" model="ir.ui.view">
+	<field name="name">$1.form</field>
+	<field name="model">$1</field>
+	<field name="arch" type="xml">
+		<form>
+			<header>
+				<!-- Add your Confirm, Cancel, etc. buttons here -->
+			</header>
+			<div class="alert alert-warning" role="alert" invisible="True">
+				<!-- Focus your users' attention to something actionable about this record -->
+			</div>
+			<sheet>
+				<div class="oe_button_box" name="button_box">
+					<!-- Add your smart buttons here (button.oe_stat_button) -->
+				</div>
+				<group name="main">
+					<group name="left_side">
+					</group>
+					<group name="right_side">
+					</group>
+				</group>
+				<notebook>
+					<page string="Lines" name="$1_lines">
+						<!-- Add your fields here, customarily the only field in the first tab is a list view of model lines -->
+					</page>
+				</notebook>
+			</sheet>
+			<chatter/>
+		</form>
+	</field>
+</record>"#
+					.to_string(),
+			),
+			..Default::default()
+		},
+		CompletionItem {
+			kind: Some(CompletionItemKind::SNIPPET),
+			label: "search-view".to_string(),
+			insert_text_format: Some(InsertTextFormat::SNIPPET),
+			insert_text: Some(
+				r#"
+<record id="view_${1:model}_search" model="ir.ui.view">
+	<field name="name">$1.form</field>
+	<field name="model">$1</field>
+	<field name="arch" type="xml">
+		<search>
+			<field name="$2"/>
+			<separator/>
+			<filter name="filter_$2" domain="[]"/>
+			<group>
+				<filter name="group_by_$2" string="$2" context="{'group_by': '$2'}"/>
+			</group>
+		</search>
+	</field>
 </record>"#
 					.to_string(),
 			),
@@ -2038,6 +2421,36 @@ struct AttrPair<'a> {
 	lhs_val: Option<(ImStr, usize)>,
 	rhs_val: Option<(ImStr, usize)>,
 }
+fn is_python_expression_attribute(attribute: &str) -> bool {
+	const EXPRESSION_ATTRIBUTES: &[&str] = &[
+		"t-if",
+		"t-elif",
+		"t-else-if",
+		"t-foreach",
+		"t-value",
+		"t-esc",
+		"t-out",
+		"t-raw",
+		"t-field",
+		"t-options",
+		"t-lang",
+		"t-key",
+		"t-att",
+	];
+	EXPRESSION_ATTRIBUTES.contains(&attribute) || attribute.starts_with("t-att-") || attribute.starts_with("t-options-")
+}
+
+fn csv_entries(value: &str, start: usize) -> impl Iterator<Item = (&str, core::ops::Range<usize>)> {
+	let mut offset = start;
+	value.split(',').map(move |entry| {
+		let begin = offset;
+		offset += entry.len() + 1;
+		let needle = entry.trim_matches(|c: char| c == '!' || c.is_whitespace());
+		let begin = begin + (entry.find(needle).unwrap_or(0));
+		(needle, begin..begin + needle.len())
+	})
+}
+
 fn attr_pair<'a>(lhs: &'a str, rhs: &'a str) -> AttrPair<'a> {
 	AttrPair {
 		lhs,

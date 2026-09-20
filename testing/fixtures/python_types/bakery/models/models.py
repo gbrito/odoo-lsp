@@ -101,6 +101,51 @@ class Bread(models.Model):
         foobar["f"]
         #        ^complete fool
 
+    def test_update(self):
+        foobar = {'abc': 123}
+        abc = foobar['abc']
+        #^type int
+        foobar['abc'] = True
+        abc = foobar['abc']
+        #^type bool
+
+        foobar.update({'abc': 'some string'})
+        abc = foobar['abc']
+        #^type str
+
+        foobar.update(abc=123)
+        abc = foobar['abc']
+        #^type int
+
+        another = {'ddd': 123}
+        foobar.update(**another)
+        ddd = foobar['ddd']
+        #^type int
+
+        nested = {'ddd': 'another string'}
+        foobar.update({'cake': 123, **nested})
+        cake = foobar['cake']
+        #^type int
+        ddd = foobar['ddd']
+        #^type str
+
+    def test_misc(self):
+        foo = [self.env.ref('bakery.baba')]
+        #^type list[Model["bakery.bread"]]
+
+        for aaa, bbb in self:
+            #^type Model["bakery.bread"]
+            bbb
+            #^type Model["bakery.bread"]
+
+    def _make_dict(self, food=123):
+        return {'food': food}
+
+    def test_default_arguments(self):
+        what = self._make_dict(food='asd')
+        food = what['food']
+        #^type str
+
 
 class Wine(models.Model):
     _name = "bakery.wine"
@@ -122,12 +167,31 @@ class Wine(models.Model):
             value
             # ^type float
 
+        for name, make, value in self._read_group(domain=domain, groupby=['name', 'make'], aggregates=['value:sum']):
+            #^type str
+            make
+            #^type str
+            value
+            #^type float
+
     def _test_mapped(self):
         foo = self.mapped("make")
         # ^type list[str]
+
+        bar = self.mapped(lambda obj: obj)
+        #^type Model["bakery.wine"]
 
     def test_grouped(self):
         for name, records in self.grouped("name").items():
             # ^type str
             records
             # ^type Model["bakery.wine"]
+        for (some, thing), _records in self.grouped(lambda mov: (mov.name, mov.value)).items():
+            #^type str
+            thing
+            #^type float
+
+    def test_read(self):
+        what = self.read(['name', 'make'])
+        name = what[0].get('name', None)
+        #^type str

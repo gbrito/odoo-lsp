@@ -20,7 +20,7 @@ pub mod fs {
 			let bytes = fs.get(path).ok_or_else(|| {
 				std::io::Error::new(
 					std::io::ErrorKind::NotFound,
-					format!("{} not found in test_utils::TEST_FS", path.display()),
+					format!("{} not found in test_utils::fs::TEST_FS", path.display()),
 				)
 			})?;
 			Ok(String::from_utf8(bytes.to_vec()).expect("non utf-8"))
@@ -78,8 +78,8 @@ pub mod index {
 			panic!("can't modify test_utils::fs::TEST_FS");
 		}
 		// Index the model from the file
-		let py_bytes = py.expect("Python source required").as_bytes();
-		let models = crate::index::index_models(py_bytes).unwrap();
+		let py_source = py.expect("Python source required");
+		let models = crate::index::index_models(py_source).unwrap();
 		for model in models {
 			if let crate::model::ModelType::Base { name, .. } = &model.type_ {
 				let entry = ModelEntry {
@@ -133,6 +133,15 @@ class Quux(Model):
 
 	def test(self):
 		return super().test()
+
+	def _identity(self, foo=123):
+		return foo
+
+	def test_identity(self):
+		return {
+			'int': self._identity(),
+			'self': self._identity(foo=self),
+		}
 "#;
 		pub fn prepare_foo_index() -> ModelIndex {
 			const ROOT: &str = "/addons";
@@ -144,7 +153,7 @@ class Quux(Model):
 			}
 
 			let index = ModelIndex::default();
-			let foo_models = index_models(FOO_PY).unwrap();
+			let foo_models = index_models(core::str::from_utf8(FOO_PY).expect("FOO_PY is utf-8")).unwrap();
 
 			let root = _I(ROOT);
 			let path = PathSymbol::strip_root(root, Path::new(FOO_PY_PATH));

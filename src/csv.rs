@@ -45,7 +45,7 @@ pub struct CsvCursorContext<'a> {
 
 impl Backend {
 	/// Provide completions for CSV files (ir.model.access.csv)
-	pub async fn csv_completions(
+	pub fn csv_completions(
 		&self,
 		params: CompletionParams,
 		rope: RopeSlice<'_>,
@@ -69,10 +69,10 @@ impl Backend {
 
 		match context.column_type {
 			Some(CsvColumn::ModelId) => {
-				self.complete_csv_model_id(&context, &contents, rope).await
+				self.complete_csv_model_id(&context, &contents, rope)
 			}
 			Some(CsvColumn::GroupId) => {
-				self.complete_csv_group_id(&context, &contents, rope, current_module).await
+				self.complete_csv_group_id(&context, &contents, rope, current_module)
 			}
 			_ => Ok(None),
 		}
@@ -163,7 +163,7 @@ impl Backend {
 	}
 
 	/// Complete model_id:id column (e.g., "model_sale_order")
-	async fn complete_csv_model_id(
+	fn complete_csv_model_id(
 		&self,
 		context: &CsvCursorContext<'_>,
 		_contents: &str,
@@ -209,7 +209,7 @@ impl Backend {
 	}
 
 	/// Complete group_id:id column (e.g., "base.group_user")
-	async fn complete_csv_group_id(
+	fn complete_csv_group_id(
 		&self,
 		context: &CsvCursorContext<'_>,
 		_contents: &str,

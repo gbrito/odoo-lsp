@@ -10,7 +10,7 @@ use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 
 use dashmap::DashMap;
-use dashmap::mapref::one::RefMut;
+use dashmap::mapref::one::{Ref, RefMut};
 use dashmap::try_result::TryResult;
 use derive_more::{Deref, DerefMut};
 use mini_moka::sync::Cache;
@@ -22,8 +22,10 @@ use ts_macros::query;
 use crate::analyze::TypeId;
 use crate::prelude::*;
 
-use crate::analyze::FunctionParam;
+use crate::analyze::{FunctionParam, function_parameters};
 use crate::{ImStr, errloc, format_loc, test_utils};
+
+pub const BASE_MODEL: &str = "base";
 
 #[derive(Clone, Debug)]
 pub struct Model {
@@ -394,6 +396,9 @@ impl Method {
 		if other.docstring.is_some() {
 			self_.docstring = other.docstring.clone();
 		}
+		if other.arguments.is_some() {
+			self_.arguments.clone_from(&other.arguments);
+		}
 		if self_.locations.is_empty() {
 			self_.locations.clone_from(&other.locations);
 			return;
@@ -503,6 +508,18 @@ impl Display for ModelLocation {
 			self.0.range.start.line + 1,
 			self.0.range.start.character + 1,
 		)
+	}
+}
+
+impl ModelIndex {
+	/// Shadows [`DashMap::try_get_mut`]: tolerates short contention from parallel request handlers,
+	/// and only reports [`TryResult::Locked`] for a lock that stays held (a genuine deadlock).
+	pub fn try_get_mut<Q>(&self, model: &Q) -> TryResult<RefMut<'_, ModelName, ModelEntry>>
+	where
+		ModelName: core::borrow::Borrow<Q>,
+		Q: core::hash::Hash + Eq + ?Sized,
+	{
+		crate::utils::ride_out_contention(|| self.inner.try_get_mut(model))
 	}
 }
 
@@ -719,6 +736,10 @@ impl ModelIndex {
 							.extend(ancestors.iter().map(|sym| ModelName::from(_I(sym))));
 						// Set the base type from the model definition
 						entry.base_type = item.base_type;
+						let implicit = ModelName::from(_I(BASE_MODEL));
+						if base.as_str() != BASE_MODEL && !entry.ancestors.contains(&implicit) {
+							entry.ancestors.push(implicit);
+						}
 					} else if let Some(base) = entry.base.as_ref() {
 						warn!(
 							"Conflicting bases for {}:\nfirst={base}\n  new={}",
@@ -737,7 +758,7 @@ impl ModelIndex {
 					if replace {
 						for inherit in inherits {
 							let Some(inherit) = _G(inherit) else { continue };
-							if let Some(mut entry) = self.get_mut(&inherit) {
+							if let Some(mut entry) = self.try_get_mut(&inherit).expect(format_loc!("deadlock")) {
 								entry.descendants.retain(|loc| loc.0.path != path)
 							}
 						}
@@ -755,6 +776,12 @@ impl ModelIndex {
 						entry
 							.ancestors
 							.extend(ancestors.iter().map(|sym| ModelName::from(_I(sym))));
+						if !replace {
+							// A newly loaded module (e.g. one that got auto-installed) extends a model
+							// which may already be populated; drop the cache so it gets regathered.
+							entry.fields = None;
+							entry.methods = None;
+						}
 						// Note: For inherit-only classes, we don't override base_type
 						// as it should come from the base model definition
 					}
@@ -771,7 +798,24 @@ impl ModelIndex {
 		&'model self,
 		model: ModelName,
 		locations_filter: &[PathSymbol],
-	) -> Option<RefMut<'model, ModelName, ModelEntry>> {
+	) -> Option<Ref<'model, ModelName, ModelEntry>> {
+		// Callers only ever read the populated entry, and request handlers run in parallel: hand
+		// out *shared* guards so readers of the same model (or merely the same shard, there are
+		// only four) do not serialize behind, or trip the deadlock detection of, one another.
+		// An exclusive guard is only taken for as long as it takes to store a fresh population.
+		if locations_filter.is_empty() {
+			match crate::utils::ride_out_contention(|| self.inner.try_get(&model)) {
+				TryResult::Present(entry) if likely(entry.fields.is_some() && entry.methods.is_some()) => {
+					return Some(entry);
+				}
+				TryResult::Present(_unpopulated) => {}
+				TryResult::Absent => return None,
+				TryResult::Locked => {
+					cold_path();
+					panic!("{} deadlock on model {}", loc!(), _R(model));
+				}
+			}
+		}
 		let mut entry = match self.try_get_mut(&model) {
 			TryResult::Present(entry) => entry,
 			TryResult::Absent => {
@@ -783,7 +827,8 @@ impl ModelIndex {
 			}
 		};
 		if likely(entry.fields.is_some() && entry.methods.is_some() && locations_filter.is_empty()) {
-			return Some(entry);
+			// populated by another handler in the meantime
+			return Some(entry.downgrade());
 		}
 		let t0 = std::time::Instant::now();
 		let locations = entry.base.iter().chain(&entry.descendants).cloned().collect::<Vec<_>>();
@@ -978,6 +1023,7 @@ impl ModelIndex {
 							.map(|scope| span_conv(scope.range()));
 						methods.push((
 							method,
+							function_parameters(body, &contents),
 							top_level_scope,
 							calls_super,
 							MinLoc {
@@ -1002,7 +1048,7 @@ impl ModelIndex {
 				.map(|filter| filter.to_path())
 				.collect::<Vec<_>>();
 
-			for (_, field) in out_fields.iter_mut() {
+			for field in out_fields.values_mut() {
 				if locations_filter
 					.iter()
 					.any(|filter| field.location.path.to_path().starts_with(filter))
@@ -1011,7 +1057,7 @@ impl ModelIndex {
 				}
 			}
 
-			for (_, method) in out_methods.iter_mut() {
+			for method in out_methods.values_mut() {
 				let method = Arc::make_mut(method);
 				for loc in method.locations.iter_mut() {
 					if locations_filter
@@ -1074,17 +1120,20 @@ impl ModelIndex {
 			properties_set.insert(_R(key).as_bytes(), PropertyKind::Field);
 		}
 
-		for (key, top_level_scope, calls_super, method_location) in methods.into_iter().flatten() {
+		for (key, parameters, top_level_scope, calls_super, method_location) in methods.into_iter().flatten() {
 			match out_methods.entry(key.into()) {
 				Entry::Occupied(mut old_method) => {
-					old_method
-						.get_mut()
-						.add_override(method_location, top_level_scope, calls_super);
+					let method = old_method.get_mut();
+					method.add_override(method_location, top_level_scope, calls_super);
+					if parameters.is_some() && (!calls_super || method.arguments.is_none()) {
+						Arc::make_mut(method).arguments = parameters;
+					}
 				}
 				Entry::Vacant(empty) => {
 					empty.insert(
 						Method {
 							locations: vec![TrackedMinLoc::with_super(method_location, calls_super)],
+							arguments: parameters,
 							..Default::default()
 						}
 						.into(),
@@ -1115,7 +1164,7 @@ impl ModelIndex {
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
 		entry.properties_by_prefix = properties_set;
-		Some(entry)
+		Some(entry.downgrade())
 	}
 
 	/// Get all model names that have definitions in a given file.
@@ -1148,6 +1197,7 @@ impl ModelIndex {
 	/// - `range` spans the entire range of `foo.bar.baz`
 	///
 	/// Returns an error if resolution fails before `needle` is exhausted.
+	#[instrument(skip_all, err, ret)]
 	pub fn resolve_mapped(
 		&self,
 		model: &mut Spur,
@@ -1155,10 +1205,10 @@ impl ModelIndex {
 		mut range: Option<&mut ByteRange>,
 	) -> Result<(), ResolveMappedError> {
 		while let Some((lhs, rhs)) = needle.split_once('.') {
-			trace!("(resolved_mapped) `{needle}` model=`{}`", _R(*model));
+			debug!(model = _R(*model), lhs, needle);
 			let mut resolved = _G(lhs).and_then(|key| self.resolve_related_field(key.into(), *model));
 			if let Some(normalized) = resolved {
-				trace!("(resolved_mapped) prenormalized: {}", _R(normalized));
+				debug!(normalized = _R(normalized));
 			}
 			// lhs: foo
 			// rhs: ba
@@ -1199,6 +1249,7 @@ impl ModelIndex {
 			};
 			*needle = rhs;
 			*model = rel;
+			debug!(needle, model = _R(*model), "step");
 			// old range: foo.bar.baz
 			// range:         bar.baz
 			if let Some(range) = range.as_mut() {

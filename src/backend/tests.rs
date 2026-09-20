@@ -325,3 +325,101 @@ fn test_damage_zone_cases() {
 	let zone = delta.damage_zone(rope.slice(..), None);
 	assert!(zone.is_none(), "Empty deltas should return None");
 }
+
+/// Regression: request handlers run in parallel, so a `did_change` holding a document's
+/// `get_mut` write guard used to make a concurrent `completion`'s `try_get` panic with
+/// "deadlock" and drop the request. [`DocumentMap::await_document`] must instead wait out the
+/// brief write section and then read the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn await_document_waits_out_writer() {
+	use std::sync::Arc;
+	use std::time::Duration;
+
+	let map = Arc::new(Documents::default());
+	map.insert("doc".to_string(), Document::new(Rope::from_str("v1")));
+
+	// Hold the shard's write guard on a blocking thread, mimicking a `did_change` mid-edit.
+	let holder_map = Arc::clone(&map);
+	let holder = tokio::task::spawn_blocking(move || {
+		let mut guard = holder_map.get_mut("doc").unwrap();
+		std::thread::sleep(Duration::from_millis(50));
+		guard.rope = Rope::from_str("v2");
+	});
+
+	// Ensure the writer has actually taken the guard before we contend for it.
+	tokio::time::sleep(Duration::from_millis(5)).await;
+
+	let document = map.get_blocking("doc", "test").await;
+	assert_eq!(
+		document.map(|doc| doc.rope.to_string()),
+		Some("v2".to_string()),
+		"should read the post-write value, not panic"
+	);
+
+	holder.await.unwrap();
+
+	// Absent keys resolve to `None` rather than blocking.
+	assert!(map.get_blocking("missing", "test").await.is_none());
+}
+
+#[test]
+fn test_method_arguments_indexed_eagerly() {
+	let py: &'static str = r#"
+class Foo(models.Model):
+    _name = 'test.model'
+    def no_args(self):
+        pass
+    def with_args(self, arg, key=None):
+        pass
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+	let entry = index.models.populate_properties(_I("test.model").into(), &[]).unwrap();
+	let methods = entry.methods.as_ref().unwrap();
+
+	let arity = |name: &str| methods.get(&_I(name)).unwrap().arguments.as_deref().map(<[_]>::len);
+	assert_eq!(arity("no_args"), Some(0));
+	assert_eq!(arity("with_args"), Some(2));
+}
+
+#[test]
+fn test_completion_snippet_omits_placeholder_for_nullary_method() {
+	let py: &'static str = r#"
+class Foo(models.Model):
+    _name = 'test.model'
+    def no_args(self):
+        pass
+    def with_args(self, arg):
+        pass
+"#;
+	let mut index = Index::default();
+	index_models_with_properties(&mut index, Some(py), None, None);
+
+	let rope = ropey::Rope::from_str("");
+	let mut items = MaxVec::new(16);
+	index
+		.complete_property_name(
+			"",
+			ByteOffset(0)..ByteOffset(0),
+			"test.model".into(),
+			rope.slice(..),
+			Some(PropertyKind::Method),
+			None,
+			false,
+			false,
+			&mut items,
+		)
+		.unwrap();
+
+	let insert_text = |label: &str| {
+		items
+			.iter()
+			.find(|item| item.label == label)
+			.and_then(|item| match item.text_edit.as_ref()? {
+				CompletionTextEdit::Edit(edit) => Some(edit.new_text.clone()),
+				CompletionTextEdit::InsertAndReplace(edit) => Some(edit.new_text.clone()),
+			})
+	};
+	assert_eq!(insert_text("no_args").as_deref(), Some("no_args()$0"));
+	assert_eq!(insert_text("with_args").as_deref(), Some("with_args(${1:})$0"));
+}

@@ -10,26 +10,32 @@ use crate::backend::Backend;
 use crate::backend::Text;
 use crate::index::{_G, JsQuery};
 use crate::model::PropertyKind;
+use crate::ImStr;
+use crate::python::extract_string_needle_at_offset;
 use crate::some;
 use crate::utils::{ByteOffset, MaxVec, RangeExt, span_conv, uri_to_path};
-use crate::ImStr;
 use tracing::instrument;
 use ts_macros::query;
 
 query! {
 	#[lang = "tree_sitter_javascript"]
-	OrmCallQuery(OrmObject, CallMethod, ModelArg, MethodArg);
-	// Match this.orm.call('model', 'method')
-	(call_expression
-		function: (member_expression
-			object: (member_expression
-				object: (this)
-				property: (property_identifier) @ORM_OBJECT (#eq? @ORM_OBJECT "orm"))
-			property: (property_identifier) @CALL_METHOD (#eq? @CALL_METHOD "call"))
-		arguments: (arguments
-			. (string) @MODEL_ARG
-			. ","
-			. (string) @METHOD_ARG))
+	JsCompletions(OrmObject, CallMethod, ModelArg, MethodArg, XmlId);
+
+// this.orm.call('model', 'method')
+(call_expression
+  function: (member_expression
+	object: (member_expression
+	  object: (this)
+	  property: (property_identifier) @ORM_OBJECT (#eq? @ORM_OBJECT "orm"))
+	property: (property_identifier) @CALL_METHOD (#eq? @CALL_METHOD "call"))
+  arguments: (arguments
+	. (string) @MODEL_ARG
+	. ","
+	. (string) @METHOD_ARG))
+
+(object
+  (pair (_) @_view_ref (string) @XML_ID)
+  (#match? @_view_ref "_view_ref$"))
 }
 
 query! {
@@ -131,7 +137,7 @@ impl Backend {
 		}
 
 		// try gotodefs for ORM calls
-		let query = OrmCallQuery::query();
+		let query = JsCompletions::query();
 		let mut cursor = QueryCursor::new();
 		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 		while let Some(match_) = matches.next() {
@@ -139,14 +145,25 @@ impl Backend {
 			let mut method_arg_node = None;
 
 			for capture in match_.captures {
-				match OrmCallQuery::from(capture.index) {
-					Some(OrmCallQuery::ModelArg) => {
+				let range = capture.node.byte_range();
+				match JsCompletions::from(capture.index) {
+					Some(JsCompletions::ModelArg) => {
 						model_arg_node = Some(capture.node);
 					}
-					Some(OrmCallQuery::MethodArg) => {
+					Some(JsCompletions::MethodArg) => {
 						method_arg_node = Some(capture.node);
 					}
-					_ => {}
+					Some(JsCompletions::XmlId) if range.contains_end(offset) => {
+						let range = range.shrink(1);
+						let slice = Cow::from(ok!(rope.try_slice(range.clone())));
+						return self
+							.index
+							.jump_def_xml_id(&slice, &params.text_document_position_params.text_document.uri);
+					}
+					Some(JsCompletions::XmlId)
+					| Some(JsCompletions::OrmObject)
+					| Some(JsCompletions::CallMethod)
+					| None => {}
 				}
 			}
 
@@ -366,7 +383,7 @@ impl Backend {
 		}
 
 		// try hover for ORM calls
-		let query = OrmCallQuery::query();
+		let query = JsCompletions::query();
 		let mut cursor = QueryCursor::new();
 		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 		while let Some(match_) = matches.next() {
@@ -374,14 +391,23 @@ impl Backend {
 			let mut method_arg_node = None;
 
 			for capture in match_.captures {
-				match OrmCallQuery::from(capture.index) {
-					Some(OrmCallQuery::ModelArg) => {
+				let range = capture.node.byte_range();
+				match JsCompletions::from(capture.index) {
+					Some(JsCompletions::ModelArg) => {
 						model_arg_node = Some(capture.node);
 					}
-					Some(OrmCallQuery::MethodArg) => {
+					Some(JsCompletions::MethodArg) => {
 						method_arg_node = Some(capture.node);
 					}
-					_ => {}
+					Some(JsCompletions::XmlId) if range.contains_end(offset) => {
+						let range = range.shrink(1);
+						let slice = Cow::from(ok!(rope.try_slice(range.clone())));
+						return (self.index).hover_record(&slice, Some(rope_conv(range.map_unit(ByteOffset), rope)));
+					}
+					Some(JsCompletions::XmlId)
+					| Some(JsCompletions::OrmObject)
+					| Some(JsCompletions::CallMethod)
+					| None => {}
 				}
 			}
 
@@ -578,7 +604,7 @@ impl Backend {
 		}
 
 		// Check for ORM call completions
-		let query = OrmCallQuery::query();
+		let query = JsCompletions::query();
 		let mut cursor = QueryCursor::new();
 
 		// Find the orm.call node that contains the cursor position
@@ -588,14 +614,37 @@ impl Backend {
 			let mut method_arg_node = None;
 
 			for capture in match_.captures {
-				match OrmCallQuery::from(capture.index) {
-					Some(OrmCallQuery::ModelArg) => {
+				let range = capture.node.byte_range();
+				match JsCompletions::from(capture.index) {
+					Some(JsCompletions::ModelArg) => {
 						model_arg_node = Some(capture.node);
 					}
-					Some(OrmCallQuery::MethodArg) => {
+					Some(JsCompletions::MethodArg) => {
 						method_arg_node = Some(capture.node);
 					}
-					_ => {}
+					Some(JsCompletions::XmlId) if range.contains_end(offset) => {
+						let current_module = some!(self.index.find_module_of(&path));
+						let (needle, range) = extract_string_needle_at_offset(rope, range, offset)?;
+						let mut items = MaxVec::new(completions_limit);
+						self.index.complete_xml_id(
+							&needle,
+							range,
+							rope,
+							// TODO: change this when more xmlids can be completed in js
+							Some(&[ImStr::from("ir.ui.view")]),
+							current_module,
+							None,
+							&mut items,
+						)?;
+						return Ok(Some(CompletionResponse::List(CompletionList {
+							is_incomplete: !items.has_space(),
+							items: items.into_inner(),
+						})));
+					}
+					Some(JsCompletions::XmlId)
+					| Some(JsCompletions::OrmObject)
+					| Some(JsCompletions::CallMethod)
+					| None => {}
 				}
 			}
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_lsp::LanguageServer;
 use async_lsp::lsp_types::*;
 use futures::{StreamExt, stream::FuturesUnordered};
+use odoo_lsp::prelude::*;
 use pretty_assertions::{Comparison, StrComparison};
 use rstest::*;
 use tree_sitter::Parser;
@@ -24,8 +25,13 @@ static TRACING_INIT: Once = Once::new();
 
 fn init_tracing() {
 	TRACING_INIT.call_once(|| {
+		let builder = tracing_subscriber::EnvFilter::builder();
 		tracing_subscriber::fmt()
-			.with_env_filter(tracing_subscriber::EnvFilter::builder().parse_lossy("warn,odoo_lsp=trace"))
+			.with_env_filter(
+				builder
+					.try_from_env()
+					.unwrap_or_else(|_| builder.parse("warn,odoo_lsp=debug").unwrap()),
+			)
 			.init();
 	});
 }
@@ -55,9 +61,9 @@ async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
 	_ = server.notify::<notification::Initialized>(InitializedParams {});
 
 	// <!> collect expected samples
-	let mut expected = gather_expected(&root, TestLanguages::Python);
-	expected.extend(gather_expected(&root, TestLanguages::Xml));
-	expected.extend(gather_expected(&root, TestLanguages::JavaScript));
+	let mut expected = gather_assertions(&root, TestLanguages::Python);
+	expected.extend(gather_assertions(&root, TestLanguages::Xml));
+	expected.extend(gather_assertions(&root, TestLanguages::JavaScript));
 	expected.retain(|_, expected| {
 		!expected.complete.is_empty()
 			|| !expected.diag.is_empty()
@@ -69,499 +75,20 @@ async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
 			|| !expected.token.is_empty()
 	});
 
+	// <!> open every document first: request handlers run in parallel, so a fixture whose
+	// expectations depend on modules loaded by a sibling document (e.g. auto_install)
+	// would otherwise race against that sibling's `did_open`.
+	let mut opened: FuturesUnordered<_> = expected
+		.keys()
+		.map(|path| open_document(server.clone(), path.clone()))
+		.collect();
+	while opened.next().await.is_some() {}
+	drop(opened);
+
 	// <!> compare and run
 	let mut expected: FuturesUnordered<_> = expected
 		.into_iter()
-		.map(|(path, expected)| {
-
-			let mut server = server.clone();
-			let text = match std::fs::read_to_string(&path) {
-				Ok(t) => t,
-				Err(e) => panic!("Failed to read {}: {e}", path.display()),
-			};
-			async move {
-				let mut diffs = vec![];
-
-				let language_id = match path.extension().unwrap().to_string_lossy().as_ref() {
-					"py" => "python",
-					"xml" => "xml",
-					"js" => "javascript",
-					unk => panic!("unknown file extension {unk}"),
-				}
-				.to_string();
-
-				let uri = Url::from_file_path(&path).unwrap();
-
-				_ = server.did_open(DidOpenTextDocumentParams {
-					text_document: TextDocumentItem {
-						uri: uri.clone(),
-						language_id,
-						version: 1,
-						text,
-					},
-				});
-
-				let diags = server
-					.document_diagnostic(DocumentDiagnosticParams {
-						text_document: TextDocumentIdentifier { uri: uri.clone() },
-						identifier: None,
-						previous_result_id: None,
-						work_done_progress_params: Default::default(),
-						partial_result_params: Default::default(),
-					})
-					.await;
-				if let Ok(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(report))) = diags {
-					let actual = report
-						.full_document_diagnostic_report
-						.items
-						.iter()
-						.map(|diag| (diag.range.start, diag.message.clone()))
-						.collect::<Vec<_>>();
-					if expected.diag[..] != actual[..] {
-						diffs.push(format!(
-							"[diag] {}\n{}",
-							path.display(),
-							Comparison::new(&expected.diag[..], &actual[..]),
-						));
-					}
-
-					if !expected.related.is_empty() {
-						// Group consecutive ^related assertions by their position
-						// They should all point to the same line/character where an assertion exists
-						let mut related_groups: Vec<(Position, Vec<String>)> = Vec::new();
-
-						for (pos, msg) in &expected.related {
-							if let Some(last_group) = related_groups.last_mut()
-								&& last_group.0 == *pos {
-									last_group.1.push(msg.clone());
-									continue;
-								}
-							// Start a new group
-							related_groups.push((*pos, vec![msg.clone()]));
-						}
-
-						for (pos, expected_msgs) in related_groups {
-							// The position of ^related assertions points to the line above them
-							// First check if there's a diagnostic at this position
-							let diag_at_pos = report.full_document_diagnostic_report.items.iter()
-								.find(|d| d.range.start.line == pos.line && d.range.start.character == pos.character);
-
-							if let Some(diag) = diag_at_pos {
-								let actual_related = diag.related_information.as_ref()
-									.map(|r| r.iter().map(|info| info.message.clone()).collect::<Vec<_>>())
-									.unwrap_or_default();
-
-								if expected_msgs.len() != actual_related.len() {
-									diffs.push(format!(
-										"[related] {}:{}:{}\n\nExpected {} related entries but found {}:\n\nExpected:\n{}\n\nActual:\n{}",
-										path.display(),
-										pos.line + 1,
-										pos.character + 1,
-										expected_msgs.len(),
-										actual_related.len(),
-										expected_msgs.iter().map(|m| format!("  - {}", m)).collect::<Vec<_>>().join("\n"),
-										if actual_related.is_empty() {
-											"  (no related information)".to_string()
-										} else {
-											actual_related.iter().map(|m| format!("  - {}", m)).collect::<Vec<_>>().join("\n")
-										}
-									));
-								} else {
-									for expected_msg in &expected_msgs {
-										if !actual_related.iter().any(|actual| actual.contains(expected_msg)) {
-											diffs.push(format!(
-												"[related] {}:{}:{}\n\nRelated entry mismatch:\n\nExpected to find:\n  \"{}\"\n\nBut actual related entries were:\n{}",
-												path.display(),
-												pos.line + 1,
-												pos.character + 1,
-												expected_msg,
-												actual_related.iter().map(|m| format!("  - {}", m)).collect::<Vec<_>>().join("\n")
-											));
-										}
-									}
-								}
-							} else {
-								diffs.push(format!(
-									"[related] {}:{}:{}\n\nNo diagnostic found at this position to attach related information to",
-									path.display(),
-									pos.line + 1,
-									pos.character + 1
-								));
-							}
-						}
-					}
-				} else {
-					diffs.push(format!("[diag] failed to get diag: {diags:?}\n\tat {}", path.display()))
-				}
-
-				let completions: FuturesUnordered<_> = expected
-					.complete
-					.iter()
-					.map(|(position, expected)| {
-						let mut server = server.clone();
-						let uri = uri.clone();
-						let path = path.display();
-						async move {
-							let completions = server
-								.completion(CompletionParams {
-									text_document_position: TextDocumentPositionParams {
-										text_document: TextDocumentIdentifier { uri },
-										position: *position,
-									},
-									work_done_progress_params: Default::default(),
-									partial_result_params: Default::default(),
-									context: None,
-								})
-								.await;
-							if let Ok(Some(CompletionResponse::List(list))) = completions {
-								let mut actual =
-									list.items.iter().map(|comp| comp.label.to_string()).collect::<Vec<_>>();
-								let mut expected_sorted = expected.clone();
-								actual.sort();
-								expected_sorted.sort();
-								if expected_sorted != actual {
-									format!(
-										"[complete] in {path}:{}:{}\n{}",
-										position.line + 1,
-										position.character + 1,
-										Comparison::new(&expected[..], &actual[..]),
-									)
-								} else {
-									String::new()
-								}
-							} else {
-								format!(
-									"[complete] failed to get completions: {completions:?}\n\tat {path}:{}:{}",
-									position.line + 1,
-									position.character + 1
-								)
-							}
-						}
-					})
-					.collect();
-
-				let types: FuturesUnordered<_> = expected
-					.r#type
-					.iter()
-					.map(|(position, expected)| {
-						let server = server.clone();
-						let uri = uri.clone();
-						let path = path.display();
-						async move {
-							let r#type = server
-								.request::<InspectType>(TextDocumentPositionParams {
-									text_document: TextDocumentIdentifier { uri: uri.clone() },
-									position: *position,
-								})
-								.await;
-							if let Ok(actual) = r#type {
-								let actual = actual.as_deref().unwrap_or("None");
-								if expected != actual {
-									format!(
-										"[type] in {path}:{}:{}  {}",
-										position.line + 1,
-										position.character + 1,
-										StrComparison::new(expected, actual),
-									)
-								} else {
-									String::new()
-								}
-							} else {
-								format!(
-									"[type] failed to get type: {type:?}\n\tat {path}:{}:{}",
-									position.line + 1,
-									position.character + 1
-								)
-							}
-						}
-					})
-					.collect();
-
-				let definitions: FuturesUnordered<_> = expected
-					.def
-					.iter()
-					.map(|position| {
-						let mut server = server.clone();
-						let uri = uri.clone();
-						let path = path.display();
-						async move {
-							let definition = server
-								.definition(GotoDefinitionParams {
-									text_document_position_params: TextDocumentPositionParams {
-										text_document: TextDocumentIdentifier { uri },
-										position: *position,
-									},
-									work_done_progress_params: Default::default(),
-									partial_result_params: Default::default(),
-								})
-								.await;
-							match definition {
-								Ok(Some(GotoDefinitionResponse::Scalar(location))) => {
-									// Check if the definition points to a valid file
-									if location.uri.to_file_path().is_ok() {
-										String::new()
-									} else {
-										format!(
-											"[def] invalid file path in {path}:{}:{}",
-											position.line + 1,
-											position.character + 1
-										)
-									}
-								}
-								Ok(Some(GotoDefinitionResponse::Array(locations))) => {
-									if !locations.is_empty() && locations[0].uri.to_file_path().is_ok() {
-										String::new()
-									} else {
-										format!(
-											"[def] no valid definitions in {path}:{}:{}",
-											position.line + 1,
-											position.character + 1
-										)
-									}
-								}
-								Ok(Some(GotoDefinitionResponse::Link(_))) => {
-									// For now, just accept any link response as valid
-									String::new()
-								}
-								Ok(None) => {
-									format!(
-										"[def] no definition found in {path}:{}:{}",
-										position.line + 1,
-										position.character + 1
-									)
-								}
-								Err(e) => {
-									format!(
-										"[def] failed to get definition: {e:?}\\n\\tat {path}:{}:{}",
-										position.line + 1,
-										position.character + 1
-									)
-								}
-							}
-						}
-					})
-					.collect();
-
-				// Document symbols test
-				if !expected.symbol.is_empty() {
-					let symbols_result = server
-						.document_symbol(DocumentSymbolParams {
-							text_document: TextDocumentIdentifier { uri: uri.clone() },
-							work_done_progress_params: Default::default(),
-							partial_result_params: Default::default(),
-						})
-						.await;
-
-					match symbols_result {
-						Ok(Some(DocumentSymbolResponse::Nested(symbols))) => {
-							let actual_names = collect_symbol_names(&symbols);
-							for expected_name in &expected.symbol {
-								if !actual_names.iter().any(|n| n.contains(expected_name)) {
-									diffs.push(format!(
-										"[symbol] in {}\n\nExpected symbol '{}' not found.\nActual symbols: {:?}",
-										path.display(),
-										expected_name,
-										actual_names
-									));
-								}
-							}
-						}
-						Ok(Some(DocumentSymbolResponse::Flat(symbols))) => {
-							let actual_names: Vec<_> = symbols.iter().map(|s| s.name.clone()).collect();
-							for expected_name in &expected.symbol {
-								if !actual_names.iter().any(|n| n.contains(expected_name)) {
-									diffs.push(format!(
-										"[symbol] in {}\n\nExpected symbol '{}' not found.\nActual symbols: {:?}",
-										path.display(),
-										expected_name,
-										actual_names
-									));
-								}
-							}
-						}
-						Ok(None) => {
-							diffs.push(format!(
-								"[symbol] in {}\n\nNo symbols returned, expected: {:?}",
-								path.display(),
-								expected.symbol
-							));
-						}
-						Err(e) => {
-							diffs.push(format!(
-								"[symbol] in {}\n\nFailed to get symbols: {:?}",
-								path.display(),
-								e
-							));
-						}
-					}
-				}
-
-				// Inlay hints test
-				let hints: FuturesUnordered<_> = expected
-					.hint
-					.iter()
-					.map(|(position, expected_hint)| {
-						let mut server = server.clone();
-						let uri = uri.clone();
-						let path = path.display();
-						let position = *position;
-						let expected_hint = expected_hint.clone();
-						async move {
-							// Request hints for a small range around the position
-							let range = Range {
-								start: Position {
-									line: position.line.saturating_sub(1),
-									character: 0,
-								},
-								end: Position {
-									line: position.line + 2,
-									character: 0,
-								},
-							};
-							let hints_result = server
-								.inlay_hint(InlayHintParams {
-									text_document: TextDocumentIdentifier { uri },
-									range,
-									work_done_progress_params: Default::default(),
-								})
-								.await;
-
-							match hints_result {
-								Ok(Some(hints)) => {
-									// Find a hint at or near the expected position
-									let matching_hint = hints.iter().find(|hint| {
-										hint.position.line == position.line
-											&& hint.position.character >= position.character
-									});
-
-									if let Some(hint) = matching_hint {
-										let label = match &hint.label {
-											InlayHintLabel::String(s) => s.clone(),
-											InlayHintLabel::LabelParts(parts) => {
-												parts.iter().map(|p| p.value.as_str()).collect()
-											}
-										};
-										// Check if the hint contains the expected text
-										if !label.contains(&expected_hint) {
-											format!(
-												"[hint] in {path}:{}:{}\n\nExpected hint containing '{}', got '{}'",
-												position.line + 1,
-												position.character + 1,
-												expected_hint,
-												label
-											)
-										} else {
-											String::new()
-										}
-									} else {
-										format!(
-											"[hint] in {path}:{}:{}\n\nNo hint found at position, expected '{}'.\nAvailable hints: {:?}",
-											position.line + 1,
-											position.character + 1,
-											expected_hint,
-											hints.iter().map(|h| format!("{}:{} - {:?}", h.position.line, h.position.character, h.label)).collect::<Vec<_>>()
-										)
-									}
-								}
-								Ok(None) => {
-									format!(
-										"[hint] in {path}:{}:{}\n\nNo hints returned, expected '{}'",
-										position.line + 1,
-										position.character + 1,
-										expected_hint
-									)
-								}
-								Err(e) => {
-									format!(
-										"[hint] in {path}:{}:{}\n\nFailed to get hints: {:?}",
-										position.line + 1,
-										position.character + 1,
-										e
-									)
-								}
-							}
-						}
-					})
-					.collect();
-
-				// Semantic tokens test
-				if !expected.token.is_empty() {
-					let _rope = odoo_lsp::prelude::Rope::from_str(&std::fs::read_to_string(&path).unwrap_or_default());
-					let tokens_result = server
-						.semantic_tokens_full(SemanticTokensParams {
-							text_document: TextDocumentIdentifier { uri: uri.clone() },
-							work_done_progress_params: Default::default(),
-							partial_result_params: Default::default(),
-						})
-						.await;
-
-					match tokens_result {
-						Ok(Some(SemanticTokensResult::Tokens(tokens))) => {
-							// Decode delta-encoded tokens to absolute positions
-							let decoded = decode_semantic_tokens(&tokens.data);
-
-							for (position, expected_type) in &expected.token {
-								let matching_token = decoded.iter().find(|t| {
-									t.line == position.line
-										&& t.start_char <= position.character
-										&& position.character < t.start_char + t.length
-								});
-
-								if let Some(token) = matching_token {
-									let actual_type = token_type_name(token.token_type);
-									if actual_type != expected_type {
-										diffs.push(format!(
-											"[token] in {}:{}:{}\n\nExpected token type '{}', got '{}'",
-											path.display(),
-											position.line + 1,
-											position.character + 1,
-											expected_type,
-											actual_type
-										));
-									}
-								} else {
-									diffs.push(format!(
-										"[token] in {}:{}:{}\n\nNo token found at position, expected '{}'.\nAvailable tokens: {:?}",
-										path.display(),
-										position.line + 1,
-										position.character + 1,
-										expected_type,
-										decoded.iter().map(|t| format!("{}:{}-{} {}", t.line, t.start_char, t.start_char + t.length, token_type_name(t.token_type))).collect::<Vec<_>>()
-									));
-								}
-							}
-						}
-						Ok(Some(SemanticTokensResult::Partial(_))) => {
-							diffs.push(format!(
-								"[token] in {}\n\nGot partial result, expected full tokens",
-								path.display()
-							));
-						}
-						Ok(None) => {
-							diffs.push(format!(
-								"[token] in {}\n\nNo tokens returned, expected: {:?}",
-								path.display(),
-								expected.token
-							));
-						}
-						Err(e) => {
-							diffs.push(format!(
-								"[token] in {}\n\nFailed to get tokens: {:?}",
-								path.display(),
-								e
-							));
-						}
-					}
-				}
-
-				let mut items = completions.chain(types).chain(definitions).chain(hints);
-				while let Some(diff) = items.next().await {
-					diffs.push(diff);
-				}
-
-				diffs
-			}
-		})
+		.map(|(path, expected)| gather_expecteds(server.clone(), path, expected))
 		.collect();
 
 	let mut messages = vec![];
@@ -579,6 +106,747 @@ async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
 		ExitCode::FAILURE
 	} else {
 		ExitCode::SUCCESS
+	}
+}
+
+/// End-to-end check that the built-in RELAX NG (`odoo.rng`) schema fallback
+/// honors the `xml.schemaCompletions` toggle.
+///
+/// Both fixtures request a completion at the same `<field …/>` element-name
+/// position — a spot only the schema fallback (not the semantic analyzer) can
+/// complete. `xml_schema` leaves the feature at its default (enabled) and must
+/// offer `field`; `xml_schema_disabled` ships a `.odoo_lsp` with
+/// `"xml": { "schemaCompletions": false }` and must offer nothing there.
+#[rstest]
+#[case::enabled("xml_schema", true)]
+#[case::disabled("xml_schema_disabled", false)]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(10))]
+async fn xml_schema_toggle(#[case] fixture: &str, #[case] expect_schema: bool) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(fixture);
+	let mut server = server::setup_lsp_server(Some(2));
+
+	server
+		.initialize(InitializeParams {
+			workspace_folders: Some(vec![WorkspaceFolder {
+				uri: Url::from_file_path(&root).unwrap(),
+				name: fixture.to_string(),
+			}]),
+			..Default::default()
+		})
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let path = root.join("foo").join("data.xml");
+	let uri = Url::from_file_path(&path).unwrap();
+	let text = std::fs::read_to_string(&path).unwrap();
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: "xml".to_string(),
+			version: 1,
+			text,
+		},
+	});
+
+	// Line 2 (0-based), just past `<field` — the element name. Only the RNG
+	// schema fallback completes here.
+	let position = Position { line: 2, character: 14 };
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position,
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+
+	let labels: Vec<String> = match completions {
+		Some(CompletionResponse::List(list)) => list.items.iter().map(|it| it.label.clone()).collect(),
+		Some(CompletionResponse::Array(items)) => items.iter().map(|it| it.label.clone()).collect(),
+		None => vec![],
+	};
+
+	if expect_schema {
+		assert!(
+			labels.iter().any(|l| l == "field"),
+			"schema enabled: expected `field` completion, got {labels:?}"
+		);
+	} else {
+		assert!(
+			labels.is_empty(),
+			"schema disabled: expected no completions, got {labels:?}"
+		);
+	}
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// Full-server harness for the "deadlock when opening files" symptom.
+///
+/// Mimics an editor opening every source file in a project at once on a low-core
+/// machine (`worker_threads = 1`, high `concurrency_level`) and immediately asking
+/// each for diagnostics. If any shared lock (a `DashMap` shard guard or a `by_prefix`
+/// `RwLock`) is held across an `.await` — or across the blocking module-load globwalk
+/// — a worker thread wedges and the diagnostic requests never return. That is caught
+/// by the per-probe `tokio::time::timeout` (a true worker-block can't be rescued by
+/// the server's own `TimeoutLayer`, since a blocked thread can't poll it).
+#[rstest]
+#[case("basic")]
+#[case("basic_xml")]
+#[case("auto_install_basic")]
+#[case("super_analysis")]
+#[case("python_imports")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[timeout(Duration::from_secs(120))]
+async fn concurrent_open_stays_responsive(#[case] fixture: &str) {
+	init_tracing();
+	let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(fixture);
+	// High concurrency + a single worker thread is the worst case that matches the
+	// user's report (deadlocks more often on weaker machines / lower core counts).
+	let mut server = server::setup_lsp_server(Some(16));
+
+	server
+		.initialize(InitializeParams {
+			workspace_folders: Some(vec![WorkspaceFolder {
+				uri: Url::from_file_path(&root).unwrap(),
+				name: fixture.to_string(),
+			}]),
+			..Default::default()
+		})
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+
+	let pattern = root.join("**/*.{py,xml,js}");
+	let files: Vec<PathBuf> = globwalk::glob(pattern.to_string_lossy())
+		.unwrap()
+		.filter_map(|entry| entry.ok().map(|entry| entry.into_path()))
+		.collect();
+	assert!(!files.is_empty(), "fixture {fixture} has no source files");
+
+	// Open every file at once and demand diagnostics for each, all concurrently.
+	let mut probes: FuturesUnordered<_> = files
+		.iter()
+		.cloned()
+		.map(|path| {
+			let mut server = server.clone();
+			async move {
+				let text = std::fs::read_to_string(&path).unwrap_or_default();
+				let uri = Url::from_file_path(&path).unwrap();
+				let language_id = match path.extension().and_then(|ext| ext.to_str()) {
+					Some("xml") => "xml",
+					Some("js") => "javascript",
+					_ => "python",
+				}
+				.to_string();
+				_ = server.did_open(DidOpenTextDocumentParams {
+					text_document: TextDocumentItem {
+						uri: uri.clone(),
+						language_id,
+						version: 1,
+						text,
+					},
+				});
+				server
+					.document_diagnostic(DocumentDiagnosticParams {
+						text_document: TextDocumentIdentifier { uri },
+						identifier: None,
+						previous_result_id: None,
+						work_done_progress_params: Default::default(),
+						partial_result_params: Default::default(),
+					})
+					.await
+			}
+		})
+		.collect();
+
+	let mut completed = 0usize;
+	loop {
+		match tokio::time::timeout(Duration::from_secs(30), probes.next()).await {
+			Ok(Some(res)) => {
+				res.unwrap_or_else(|err| panic!("diagnostic request errored: {err:?}"));
+				completed += 1;
+			}
+			Ok(None) => break,
+			Err(_) => panic!(
+				"server became unresponsive after {completed}/{} files — deadlock while opening files",
+				files.len()
+			),
+		}
+	}
+	assert_eq!(completed, files.len());
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// Opens `path` and waits until the server has finished processing the `did_open`.
+async fn open_document(mut server: async_lsp::ServerSocket, path: PathBuf) {
+	let text = match std::fs::read_to_string(&path) {
+		Ok(t) => t,
+		Err(e) => panic!("Failed to read {}: {e}", path.display()),
+	};
+
+	let language_id = match path.extension().unwrap().to_string_lossy().as_ref() {
+		"py" => "python",
+		"xml" => "xml",
+		"js" => "javascript",
+		unk => panic!("unknown file extension {unk}"),
+	}
+	.to_string();
+
+	let uri = Url::from_file_path(&path).unwrap();
+
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id,
+			version: 1,
+			text,
+		},
+	});
+
+	// any request on the document blocks until its `did_open` is done
+	_ = server
+		.document_diagnostic(DocumentDiagnosticParams {
+			text_document: TextDocumentIdentifier { uri },
+			identifier: None,
+			previous_result_id: None,
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await;
+}
+
+async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, expected: Expected) -> Vec<String> {
+	let mut diffs = vec![];
+
+	let uri = Url::from_file_path(&path).unwrap();
+
+	let diags = server
+		.document_diagnostic(DocumentDiagnosticParams {
+			text_document: TextDocumentIdentifier { uri: uri.clone() },
+			identifier: None,
+			previous_result_id: None,
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await;
+	if let Ok(DocumentDiagnosticReportResult::Report(DocumentDiagnosticReport::Full(report))) = diags {
+		let actual = report
+			.full_document_diagnostic_report
+			.items
+			.iter()
+			.map(|diag| (diag.range.start, diag.message.clone()))
+			.collect::<Vec<_>>();
+		if expected.diag[..] != actual[..] {
+			diffs.push(format!(
+				"[diag] {}\n{}",
+				path.display(),
+				Comparison::new(&expected.diag[..], &actual[..]),
+			));
+		}
+
+		if !expected.related.is_empty() {
+			// Group consecutive ^related assertions by their position
+			// They should all point to the same line/character where an assertion exists
+			let mut related_groups: Vec<(Position, Vec<String>)> = Vec::new();
+
+			for (pos, msg) in &expected.related {
+				if let Some(last_group) = related_groups.last_mut()
+					&& last_group.0 == *pos
+				{
+					last_group.1.push(msg.clone());
+					continue;
+				}
+				// Start a new group
+				related_groups.push((*pos, vec![msg.clone()]));
+			}
+
+			for (pos, expected_msgs) in related_groups {
+				// The position of ^related assertions points to the line above them
+				// First check if there's a diagnostic at this position
+				let diag_at_pos = report
+					.full_document_diagnostic_report
+					.items
+					.iter()
+					.find(|d| d.range.start.line == pos.line && d.range.start.character == pos.character);
+
+				if let Some(diag) = diag_at_pos {
+					let actual_related = diag
+						.related_information
+						.as_ref()
+						.map(|r| r.iter().map(|info| info.message.clone()).collect::<Vec<_>>())
+						.unwrap_or_default();
+
+					if expected_msgs.len() != actual_related.len() {
+						diffs.push(format!(
+							"[related] {}:{}:{}\n\nExpected {} related entries but found {}:\n\nExpected:\n{}\n\nActual:\n{}",
+							path.display(),
+							pos.line + 1,
+							pos.character + 1,
+							expected_msgs.len(),
+							actual_related.len(),
+							expected_msgs
+								.iter()
+								.map(|m| format!("  - {}", m))
+								.collect::<Vec<_>>()
+								.join("\n"),
+							if actual_related.is_empty() {
+								"  (no related information)".to_string()
+							} else {
+								actual_related
+									.iter()
+									.map(|m| format!("  - {}", m))
+									.collect::<Vec<_>>()
+									.join("\n")
+							}
+						));
+					} else {
+						for expected_msg in &expected_msgs {
+							if !actual_related.iter().any(|actual| actual.contains(expected_msg)) {
+								diffs.push(format!(
+									"[related] {}:{}:{}\n\nRelated entry mismatch:\n\nExpected to find:\n  \"{}\"\n\nBut actual related entries were:\n{}",
+									path.display(),
+									pos.line + 1,
+									pos.character + 1,
+									expected_msg,
+									actual_related.iter().map(|m| format!("  - {}", m)).collect::<Vec<_>>().join("\n")
+								));
+							}
+						}
+					}
+				} else {
+					diffs.push(format!(
+						"[related] {}:{}:{}\n\nNo diagnostic found at this position to attach related information to",
+						path.display(),
+						pos.line + 1,
+						pos.character + 1
+					));
+				}
+			}
+		}
+	} else {
+		diffs.push(format!("[diag] failed to get diag: {diags:?}\n\tat {}", path.display()))
+	}
+
+	let completions: FuturesUnordered<_> = expected
+		.complete
+		.iter()
+		.map(|(position, expected)| expected_completions(server.clone(), &path, &uri, position, expected))
+		.collect();
+
+	let gotodefs: FuturesUnordered<_> = expected
+		.jumpdef
+		.iter()
+		.map(|position| expected_gotodefs(server.clone(), &path, &uri, position))
+		.collect();
+
+	let types: FuturesUnordered<_> = expected
+		.r#type
+		.iter()
+		.map(|(position, expected)| expected_types(&server, &path, &uri, position, expected))
+		.collect();
+
+	let definitions: FuturesUnordered<_> = expected
+		.def
+		.iter()
+		.map(|position| expected_definitions(&server, &path, &uri, position))
+		.collect();
+
+	// Document symbols test
+	if !expected.symbol.is_empty() {
+		let symbols_result = server
+			.clone()
+			.document_symbol(DocumentSymbolParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				work_done_progress_params: Default::default(),
+				partial_result_params: Default::default(),
+			})
+			.await;
+
+		match symbols_result {
+			Ok(Some(DocumentSymbolResponse::Nested(symbols))) => {
+				let actual_names = collect_symbol_names(&symbols);
+				for expected_name in &expected.symbol {
+					if !actual_names.iter().any(|n| n.contains(expected_name)) {
+						diffs.push(format!(
+							"[symbol] in {}\n\nExpected symbol '{}' not found.\nActual symbols: {:?}",
+							path.display(),
+							expected_name,
+							actual_names
+						));
+					}
+				}
+			}
+			Ok(Some(DocumentSymbolResponse::Flat(symbols))) => {
+				let actual_names: Vec<_> = symbols.iter().map(|s| s.name.clone()).collect();
+				for expected_name in &expected.symbol {
+					if !actual_names.iter().any(|n| n.contains(expected_name)) {
+						diffs.push(format!(
+							"[symbol] in {}\n\nExpected symbol '{}' not found.\nActual symbols: {:?}",
+							path.display(),
+							expected_name,
+							actual_names
+						));
+					}
+				}
+			}
+			Ok(None) => {
+				diffs.push(format!(
+					"[symbol] in {}\n\nNo symbols returned, expected: {:?}",
+					path.display(),
+					expected.symbol
+				));
+			}
+			Err(e) => {
+				diffs.push(format!(
+					"[symbol] in {}\n\nFailed to get symbols: {:?}",
+					path.display(),
+					e
+				));
+			}
+		}
+	}
+
+	// Inlay hints test
+	let hints: FuturesUnordered<_> = expected
+		.hint
+		.iter()
+		.map(|(position, expected_hint)| {
+			let mut server = server.clone();
+			let uri = uri.clone();
+			let path = path.display();
+			let position = *position;
+			let expected_hint = expected_hint.clone();
+			async move {
+				// Request hints for a small range around the position
+				let range = async_lsp::lsp_types::Range {
+					start: Position {
+						line: position.line.saturating_sub(1),
+						character: 0,
+					},
+					end: Position {
+						line: position.line + 2,
+						character: 0,
+					},
+				};
+				let hints_result = server
+					.inlay_hint(InlayHintParams {
+						text_document: TextDocumentIdentifier { uri },
+						range,
+						work_done_progress_params: Default::default(),
+					})
+					.await;
+
+				match hints_result {
+					Ok(Some(hints)) => {
+						// Find a hint at or near the expected position
+						let matching_hint = hints.iter().find(|hint| {
+							hint.position.line == position.line
+								&& hint.position.character >= position.character
+						});
+
+						if let Some(hint) = matching_hint {
+							let label = match &hint.label {
+								InlayHintLabel::String(s) => s.clone(),
+								InlayHintLabel::LabelParts(parts) => {
+									parts.iter().map(|p| p.value.as_str()).collect()
+								}
+							};
+							// Check if the hint contains the expected text
+							if !label.contains(&expected_hint) {
+								format!(
+									"[hint] in {path}:{}:{}\n\nExpected hint containing '{}', got '{}'",
+									position.line + 1,
+									position.character + 1,
+									expected_hint,
+									label
+								)
+							} else {
+								String::new()
+							}
+						} else {
+							format!(
+								"[hint] in {path}:{}:{}\n\nNo hint found at position, expected '{}'.\nAvailable hints: {:?}",
+								position.line + 1,
+								position.character + 1,
+								expected_hint,
+								hints.iter().map(|h| format!("{}:{} - {:?}", h.position.line, h.position.character, h.label)).collect::<Vec<_>>()
+							)
+						}
+					}
+					Ok(None) => {
+						format!(
+							"[hint] in {path}:{}:{}\n\nNo hints returned, expected '{}'",
+							position.line + 1,
+							position.character + 1,
+							expected_hint
+						)
+					}
+					Err(e) => {
+						format!(
+							"[hint] in {path}:{}:{}\n\nFailed to get hints: {:?}",
+							position.line + 1,
+							position.character + 1,
+							e
+						)
+					}
+				}
+			}
+		})
+		.collect();
+
+	// Semantic tokens test
+	if !expected.token.is_empty() {
+		let _rope = odoo_lsp::prelude::Rope::from_str(&std::fs::read_to_string(&path).unwrap_or_default());
+		let tokens_result = server
+			.clone()
+			.semantic_tokens_full(SemanticTokensParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				work_done_progress_params: Default::default(),
+				partial_result_params: Default::default(),
+			})
+			.await;
+
+		match tokens_result {
+			Ok(Some(SemanticTokensResult::Tokens(tokens))) => {
+				// Decode delta-encoded tokens to absolute positions
+				let decoded = decode_semantic_tokens(&tokens.data);
+
+				for (position, expected_type) in &expected.token {
+					let matching_token = decoded.iter().find(|t| {
+						t.line == position.line
+							&& t.start_char <= position.character
+							&& position.character < t.start_char + t.length
+					});
+
+					if let Some(token) = matching_token {
+						let actual_type = token_type_name(token.token_type);
+						if actual_type != expected_type {
+							diffs.push(format!(
+								"[token] in {}:{}:{}\n\nExpected token type '{}', got '{}'",
+								path.display(),
+								position.line + 1,
+								position.character + 1,
+								expected_type,
+								actual_type
+							));
+						}
+					} else {
+						diffs.push(format!(
+							"[token] in {}:{}:{}\n\nNo token found at position, expected '{}'.\nAvailable tokens: {:?}",
+							path.display(),
+							position.line + 1,
+							position.character + 1,
+							expected_type,
+							decoded.iter().map(|t| format!("{}:{}-{} {}", t.line, t.start_char, t.start_char + t.length, token_type_name(t.token_type))).collect::<Vec<_>>()
+						));
+					}
+				}
+			}
+			Ok(Some(SemanticTokensResult::Partial(_))) => {
+				diffs.push(format!(
+					"[token] in {}\n\nGot partial result, expected full tokens",
+					path.display()
+				));
+			}
+			Ok(None) => {
+				diffs.push(format!(
+					"[token] in {}\n\nNo tokens returned, expected: {:?}",
+					path.display(),
+					expected.token
+				));
+			}
+			Err(e) => {
+				diffs.push(format!(
+					"[token] in {}\n\nFailed to get tokens: {:?}",
+					path.display(),
+					e
+				));
+			}
+		}
+	}
+
+	let mut items = completions //
+		.chain(gotodefs)
+		.chain(types)
+		.chain(definitions)
+		.chain(hints);
+	while let Some(diff) = items.next().await {
+		diffs.push(diff);
+	}
+
+	diffs.retain(|diff| !diff.is_empty());
+
+	diffs
+}
+
+async fn expected_definitions(server: &async_lsp::ServerSocket, path: &Path, uri: &Url, position: &Position) -> String {
+	let mut server = server.clone();
+	let uri = uri.clone();
+	let path = path.display();
+	let definition = server
+		.definition(GotoDefinitionParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: *position,
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await;
+	match definition {
+		Ok(Some(GotoDefinitionResponse::Scalar(location))) => {
+			// Check if the definition points to a valid file
+			if location.uri.to_file_path().is_ok() {
+				String::new()
+			} else {
+				format!(
+					"[def] invalid file path in {path}:{}:{}",
+					position.line + 1,
+					position.character + 1
+				)
+			}
+		}
+		Ok(Some(GotoDefinitionResponse::Array(locations))) => {
+			if !locations.is_empty() && locations[0].uri.to_file_path().is_ok() {
+				String::new()
+			} else {
+				format!(
+					"[def] no valid definitions in {path}:{}:{}",
+					position.line + 1,
+					position.character + 1
+				)
+			}
+		}
+		Ok(Some(GotoDefinitionResponse::Link(_))) => {
+			// For now, just accept any link response as valid
+			String::new()
+		}
+		Ok(None) => {
+			format!(
+				"[def] no definition found in {path}:{}:{}",
+				position.line + 1,
+				position.character + 1
+			)
+		}
+		Err(e) => {
+			format!(
+				"[def] failed to get definition: {e:?}\n\tat {path}:{}:{}",
+				position.line + 1,
+				position.character + 1
+			)
+		}
+	}
+}
+
+async fn expected_gotodefs(mut server: async_lsp::ServerSocket, path: &Path, uri: &Url, position: &Position) -> String {
+	let uri = uri.clone();
+	let path = path.display();
+	let definition = server
+		.definition(GotoDefinitionParams {
+			text_document_position_params: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: *position,
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await;
+
+	if let Err(_) | Ok(None) = definition {
+		return format!("[jumpdef] in {path}:{}:{}", position.line + 1, position.character + 1);
+	}
+
+	String::new()
+}
+
+async fn expected_completions(
+	mut server: async_lsp::ServerSocket,
+	path: &Path,
+	uri: &Url,
+	position: &Position,
+	expected: &[String],
+) -> String {
+	let uri = uri.clone();
+	let path = path.display();
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri },
+				position: *position,
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await;
+	if let Ok(Some(CompletionResponse::List(list))) = completions {
+		let mut actual = list.items.iter().map(|comp| comp.label.to_string()).collect::<Vec<_>>();
+		let mut expected_sorted = expected.to_owned();
+		actual.sort();
+		expected_sorted.sort();
+		if expected_sorted != actual {
+			format!(
+				"[complete] in {path}:{}:{}\n{}",
+				position.line + 1,
+				position.character + 1,
+				Comparison::new(expected, &actual[..]),
+			)
+		} else {
+			String::new()
+		}
+	} else {
+		format!(
+			"[complete] failed to get completions: {completions:?}\n\tat {path}:{}:{}",
+			position.line + 1,
+			position.character + 1
+		)
+	}
+}
+
+async fn expected_types(
+	server: &async_lsp::ServerSocket,
+	path: &Path,
+	uri: &Url,
+	position: &Position,
+	expected: &String,
+) -> String {
+	let uri = uri.clone();
+	let path = path.display();
+	let r#type = server
+		.request::<InspectType>(TextDocumentPositionParams {
+			text_document: TextDocumentIdentifier { uri: uri.clone() },
+			position: *position,
+		})
+		.await;
+	if let Ok(actual) = r#type {
+		let actual = actual.as_deref().unwrap_or("None");
+		if expected != actual {
+			format!(
+				"[type] in {path}:{}:{}  {}",
+				position.line + 1,
+				position.character + 1,
+				StrComparison::new(expected, actual),
+			)
+		} else {
+			String::new()
+		}
+	} else {
+		format!(
+			"[type] failed to get type: {type:?}\n\tat {path}:{}:{}",
+			position.line + 1,
+			position.character + 1
+		)
 	}
 }
 
@@ -627,6 +895,9 @@ fn xml_query() -> &'static Query {
 
 		((Comment) @type
 		(#match? @type "\\^type "))
+
+		((Comment) @def
+		(#match? @def "\\^def"))
 	"#;
 	QUERY.get_or_init(|| Query::new(&tree_sitter_xml::LANGUAGE_XML.into(), XML_QUERY).unwrap())
 }
@@ -650,6 +921,8 @@ fn js_query() -> &'static Query {
 struct Expected {
 	diag: Vec<(Position, String)>,
 	complete: Vec<(Position, Vec<String>)>,
+	/// Shared with `.complete`, but only when the cursor is pointed at an identifier
+	jumpdef: Vec<Position>,
 	r#type: Vec<(Position, String)>,
 	def: Vec<Position>,
 	related: Vec<(Position, String)>,
@@ -707,6 +980,7 @@ struct ParsedAssertion {
 	character: u32,
 	kind: String,
 	value: String,
+	is_alphanumeric: bool,
 }
 
 impl ParsedAssertion {
@@ -724,7 +998,7 @@ impl ParsedAssertion {
 	}
 }
 
-fn gather_expected(root: &Path, lang: TestLanguages) -> HashMap<PathBuf, Expected> {
+fn gather_assertions(root: &Path, lang: TestLanguages) -> HashMap<PathBuf, Expected> {
 	let (glob, query, language) = match lang {
 		TestLanguages::Python => ("**/*.py", PyExpected::query as fn() -> _, tree_sitter_python::LANGUAGE),
 		TestLanguages::Xml => ("**/*.xml", xml_query as _, tree_sitter_xml::LANGUAGE_XML),
@@ -737,6 +1011,8 @@ fn gather_expected(root: &Path, lang: TestLanguages) -> HashMap<PathBuf, Expecte
 	for file in globwalk::glob(&path).unwrap() {
 		let Ok(file) = file else { continue };
 		let contents = std::fs::read_to_string(file.path()).unwrap();
+		let rope = Rope::from_str(&contents);
+		let rope = rope.slice(..);
 		let expected = expected.entry(file.into_path()).or_default();
 		let mut parser = Parser::new();
 		parser.set_language(&language.into()).unwrap();
@@ -748,7 +1024,7 @@ fn gather_expected(root: &Path, lang: TestLanguages) -> HashMap<PathBuf, Expecte
 		let mut captures = cursor.captures(query(), ast.root_node(), contents.as_bytes());
 		while let Some((match_, _)) = captures.next() {
 			for capture in match_.captures {
-				if let Some(assertion) = parse_assertion_from_capture(capture, &contents, &lang) {
+				if let Some(assertion) = parse_assertion_from_capture(capture, &contents, &lang, rope) {
 					assertions.push(assertion);
 				}
 			}
@@ -769,6 +1045,7 @@ fn parse_assertion_from_capture(
 	capture: &tree_sitter::QueryCapture,
 	contents: &str,
 	lang: &TestLanguages,
+	rope: RopeSlice<'_>,
 ) -> Option<ParsedAssertion> {
 	let node_text = capture.node.utf8_text(contents.as_bytes()).ok()?;
 
@@ -793,15 +1070,26 @@ fn parse_assertion_from_capture(
 
 	// Calculate position
 	let range = capture.node.range();
-	let line = range.start_point.row as _;
+	let line: u32 = range.start_point.row as _;
 	// The character position is where the caret appears in the original line
 	let character = (range.start_point.column + caret_pos_in_node) as u32;
+
+	// is the character one line above alphanumeric?
+	let ByteOffset(above_caret) = rope_conv(
+		tower_lsp_server::ls_types::Position {
+			line: line.saturating_sub(1),
+			character,
+		},
+		rope,
+	);
+	let is_alphanumeric = rope.char(above_caret).is_alphanumeric();
 
 	Some(ParsedAssertion {
 		line,
 		character,
 		kind,
 		value,
+		is_alphanumeric,
 	})
 }
 
@@ -818,6 +1106,9 @@ fn process_assertions(expected: &mut Expected, assertions: Vec<ParsedAssertion>)
 			"complete" => {
 				let completions = assertion.value.split(' ').map(String::from).collect();
 				expected.complete.push((position, completions));
+				if assertion.is_alphanumeric {
+					expected.jumpdef.push(position);
+				}
 				last_non_related_position = Some(position);
 				i += 1;
 			}

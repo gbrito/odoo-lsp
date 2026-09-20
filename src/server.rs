@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 
 use ropey::Rope;
@@ -150,7 +149,7 @@ impl LanguageServer for Backend {
 				completion_provider: Some(CompletionOptions {
 					resolve_provider: Some(true),
 					trigger_characters: Some(
-						['"', '\'', '.', '_', ',', ' ', '(', ')']
+						['"', '\'', '.', '_', ',', ' ', '(', ')', '<']
 							.iter()
 							.map(char::to_string)
 							.collect(),
@@ -221,7 +220,7 @@ impl LanguageServer for Backend {
 		let path = params.text_document.uri.path().as_str();
 		await_did_open_document!(self, path);
 
-		self.document_map.remove(path);
+		self.documents.remove(path);
 		self.record_ranges.remove(path);
 
 		let file_path = params.text_document.uri.to_file_path().unwrap();
@@ -265,22 +264,25 @@ impl LanguageServer for Backend {
 		self.ensure_nonoverlapping_roots();
 		info!(workspaces = ?self.workspaces);
 
-		for ws in self.workspaces.iter() {
-			if let Err(err) = (self.index)
-				.add_root(Path::new(ws.key()), Some(self.client.clone()))
-				.await
-			{
-				error!("could not add root {}:\n{err}", ws.key().display());
+		// Snapshot the workspace paths before awaiting: holding a `workspaces.iter()`
+		// shard read-guard across `add_root().await` deadlocks against a concurrent
+		// `workspaces.insert()` writer (reachable via un-gated `did_change_watched_files`),
+		// especially on low-core runtimes with few worker threads.
+		let workspaces = self.workspaces.iter().map(|ws| ws.key().to_owned()).collect::<Vec<_>>();
+		for ws in workspaces {
+			if let Err(err) = (self.index).add_root(&ws, Some(self.client.clone())).await {
+				error!("could not add root {}:\n{err}", ws.display());
 			}
 		}
 	}
 	#[instrument(skip_all, ret, fields(uri=params.text_document.uri.as_str()))]
 	async fn did_open(&self, params: DidOpenTextDocumentParams) {
-		self.root_setup.wait(loc!()).await;
 		// NB: fixes a race condition where completions are requested even before
 		// did_open had a chance to put in a blocker for the document, leading to
-		// flaky tests and the first completion request yielding nothing (super minor issue)
-		let _blocker = self.root_setup.block(loc!());
+		// flaky tests and the first completion request yielding nothing (super minor issue).
+		// `block_wait` acquires atomically — a plain `wait().await` + `block()` races
+		// with other concurrent `did_open`s and panics in `block`, killing the service.
+		let _blocker = self.root_setup.acquire(loc!()).await;
 
 		let file_path = params.text_document.uri.to_file_path().unwrap();
 		let file_path_str = file_path.to_str().unwrap();
@@ -318,7 +320,7 @@ impl LanguageServer for Backend {
 		}
 
 		let rope = Rope::from_str(&params.text_document.text);
-		self.document_map.insert(
+		self.documents.insert(
 			params.text_document.uri.path().as_str().to_string(),
 			Document::new(rope.clone()),
 		);
@@ -367,8 +369,9 @@ impl LanguageServer for Backend {
 		{
 			await_did_open_document!(self, path);
 			let mut document = self
-				.document_map
-				.get_mut(params.text_document.uri.path().as_str())
+				.documents
+				.get_mut_blocking(params.text_document.uri.path().as_str(), loc!())
+				.await
 				.unwrap_or_else(|| panic!("{}", format_loc!("Did not build a document for {}", params.text_document.uri.as_str())));
 			old_rope = document.rope.clone();
 			// Update the rope
@@ -406,7 +409,7 @@ impl LanguageServer for Backend {
 		self.root_setup.wait(loc!()).await;
 		_ = self.did_save_impl(params).await.inspect_err(|err| warn!("{err}"));
 	}
-	#[instrument(skip_all, ret, fields(uri = params.text_document_position_params.text_document.uri.as_str()))]
+	#[instrument(skip_all, fields(uri = params.text_document_position_params.text_document.uri.as_str(), line=params.text_document_position_params.position.line+1, col=params.text_document_position_params.position.character+1))]
 	async fn goto_definition(&self, params: GotoDefinitionParams) -> Result<Option<GotoDefinitionResponse>> {
 		self.root_setup.wait(loc!()).await;
 
@@ -418,8 +421,9 @@ impl LanguageServer for Backend {
 		};
 		await_did_open_document!(self, path);
 
-		let Some(document) = self.document_map.try_get(path).expect(format_loc!("deadlock")) else {
-			panic!("Bug: did not build a document for {}", uri.path().as_str());
+		let Some(document) = self.documents.get_blocking(path, loc!()).await else {
+			debug!("Bug: did not build a document for {}", uri.path().as_str());
+			return Ok(None);
 		};
 		if document.setup.should_wait() {
 			return Ok(None);
@@ -459,7 +463,7 @@ impl LanguageServer for Backend {
 
 		await_did_open_document!(self, path);
 
-		let Some(document) = self.document_map.get(path) else {
+		let Some(document) = self.documents.get(path) else {
 			debug!("Bug: did not build a document for {}", uri.path().as_str());
 			return Ok(None);
 		};
@@ -489,7 +493,7 @@ impl LanguageServer for Backend {
 
 		await_did_open_document!(self, path);
 
-		let Some(document) = self.document_map.get(path) else {
+		let Some(document) = self.documents.get(path) else {
 			debug!("Bug: did not build a document for {}", path);
 			return Ok(None);
 		};
@@ -534,7 +538,7 @@ impl LanguageServer for Backend {
 
 		await_did_open_document!(self, path);
 
-		let Some(document) = self.document_map.get(path) else {
+		let Some(document) = self.documents.get(path) else {
 			debug!("Bug: did not build a document for {}", path);
 			return Ok(None);
 		};
@@ -599,7 +603,7 @@ impl LanguageServer for Backend {
 
 		await_did_open_document!(self, path);
 
-		let Some(document) = self.document_map.get(path) else {
+		let Some(document) = self.documents.get(path) else {
 			debug!("Bug: did not build a document for {}", path);
 			return Ok(None);
 		};
@@ -639,13 +643,14 @@ impl LanguageServer for Backend {
 		// For methods, we need to index dependent modules and trigger lazy evaluation
 		if let crate::call_graph::CallableId::Method { model, method } = &call_data.callable {
 			if let Some(model_key) = crate::index::_G(model) {
-				if let Some(entry) = self.index.models.get(&model_key) {
-					if let Some(base) = &entry.base {
-						let file_path = base.0.path.to_path();
-						if let Some(module_key) = self.index.find_module_of(&file_path) {
-							self.index.load_modules_dependent_on(module_key).await;
-						}
-					}
+				// Resolve the path first: the model entry must not be held across the await below,
+				// loading modules needs write access to the same map.
+				let file_path = (self.index.models.get(&model_key))
+					.and_then(|entry| entry.base.as_ref().map(|base| base.0.path.to_path()));
+				if let Some(file_path) = file_path
+					&& let Some(module_key) = self.index.find_module_of(&file_path)
+				{
+					self.index.load_modules_dependent_on(module_key).await;
 				}
 			}
 			
@@ -772,7 +777,7 @@ impl LanguageServer for Backend {
 		let module_key = some!(self.index.find_module_of(&some!(uri.to_file_path())));
 		self.index.load_modules_dependent_on(module_key).await;
 		let rope = {
-			let Some(document) = self.document_map.get(uri.path().as_str()) else {
+			let Some(document) = self.documents.get(uri.path().as_str()) else {
 				debug!("Bug: did not build a document for {}", uri.path().as_str());
 				return Ok(None);
 			};
@@ -836,7 +841,7 @@ impl LanguageServer for Backend {
 				}
 			}
 		} else if ext == "csv" {
-			let completions = self.csv_completions(params, rope.slice(..)).await;
+			let completions = self.csv_completions(params, rope.slice(..));
 			match completions {
 				Ok(ret) => Ok(ret),
 				Err(err) => {
@@ -862,7 +867,7 @@ impl LanguageServer for Backend {
 					let Some(model) = _G(&completion.label) else {
 						break 'resolve;
 					};
-					let Some(mut entry) = self.index.models.get_mut(&model) else {
+					let Some(mut entry) = self.index.models.try_get_mut(&model).expect(format_loc!("deadlock")) else {
 						break 'resolve;
 					};
 					if let Err(err) = entry.resolve_details() {
@@ -900,9 +905,16 @@ impl LanguageServer for Backend {
 
 		let uri = &params.text_document_position_params.text_document.uri;
 		let path = uri.path().as_str();
-		await_did_open_document!(self, path);
+		if let Some(document) = self.documents.get_blocking(path, loc!()).await
+			&& document.setup.should_wait()
+		{
+			return Ok(Some(Hover {
+				contents: HoverContents::Scalar(MarkedString::String("Loading...".to_string())),
+				range: None,
+			}));
+		}
 
-		let document = some!(self.document_map.get(uri.path().as_str()));
+		let document = some!(self.documents.get(uri.path().as_str()));
 		let (_, ext) = some!(uri.path().as_str().rsplit_once('.'));
 		let rope = document.rope.slice(..);
 		let hover = match ext {
@@ -1098,7 +1110,7 @@ impl LanguageServer for Backend {
 		let mut diagnostics = vec![];
 		let split_path = path.rsplit_once('.');
 		if let Some((_, "py")) = split_path
-			&& let Some(mut document) = self.document_map.get_mut(path)
+			&& let Some(mut document) = self.documents.get_mut_blocking(path, loc!()).await
 		{
 			let damage_zone = document.damage_zone.take();
 			let rope = document.rope.clone();
@@ -1111,7 +1123,7 @@ impl LanguageServer for Backend {
 			);
 			diagnostics.clone_from(&document.diagnostics_cache);
 		} else if let Some((_, "csv")) = split_path
-			&& let Some(document) = self.document_map.get(path)
+			&& let Some(document) = self.documents.get(path)
 		{
 			let rope = document.rope.clone();
 			let contents = std::borrow::Cow::from(rope.slice(..));
@@ -1119,15 +1131,13 @@ impl LanguageServer for Backend {
 			let current_module = file_path.as_ref().and_then(|p| self.index.find_module_of(p));
 			diagnostics = self.csv_diagnostics(&contents, current_module);
 		} else if let Some((_, "xml")) = split_path
-			&& let Some(document) = self.document_map.get(path)
+			&& let Some(document) = self.documents.get(path)
+			&& let Some(file_path) = params.text_document.uri.to_file_path()
 		{
 			let rope = document.rope.clone();
-			let contents = std::borrow::Cow::from(rope.slice(..));
-			let file_path = params.text_document.uri.to_file_path();
-			let current_module = file_path.as_ref().and_then(|p| self.index.find_module_of(p));
-			diagnostics = self.diagnose_xml(&contents, rope.slice(..), current_module);
+			self.diagnose_xml(&file_path, rope.slice(..), &mut diagnostics);
 		} else if let Some((_, "js")) = split_path
-			&& let Some(document) = self.document_map.get(path)
+			&& let Some(document) = self.documents.get(path)
 		{
 			let rope = document.rope.clone();
 			diagnostics = self.js_diagnostics(rope.slice(..));
@@ -1151,7 +1161,7 @@ impl LanguageServer for Backend {
 			return Ok(None);
 		};
 
-		let document = some!(self.document_map.get(params.text_document.uri.path().as_str()));
+		let document = some!(self.documents.get(params.text_document.uri.path().as_str()));
 		if document.setup.should_wait() {
 			return Ok(None);
 		}
@@ -1239,7 +1249,7 @@ impl LanguageServer for Backend {
 			return Ok(None);
 		};
 
-		let document = some!(self.document_map.get(path));
+		let document = some!(self.documents.get(path));
 		let rope = document.rope.slice(..);
 
 		let symbols = match ext {
@@ -1273,7 +1283,7 @@ impl LanguageServer for Backend {
 			return Ok(None);
 		};
 
-		let document = some!(self.document_map.get(path));
+		let document = some!(self.documents.get(path));
 		let rope = document.rope.slice(..);
 
 		let hints = match ext {
@@ -1308,7 +1318,7 @@ impl LanguageServer for Backend {
 			return Ok(None);
 		};
 
-		let document = some!(self.document_map.get(path));
+		let document = some!(self.documents.get(path));
 		let rope = document.rope.slice(..);
 
 		let tokens = match ext {
@@ -1346,7 +1356,7 @@ impl LanguageServer for Backend {
 			return Ok(None);
 		};
 
-		let document = some!(self.document_map.get(path));
+		let document = some!(self.documents.get(path));
 		let rope = document.rope.slice(..);
 
 		let tokens = match ext {

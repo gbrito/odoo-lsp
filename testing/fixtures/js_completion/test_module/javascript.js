@@ -24,11 +24,15 @@ export class TestWidget extends Component {
 	}
 
 	async onButtonClick() {
-		const result = await this.orm.call("test", "test_method");
+		const result = await this.orm.call("test.model", "test_method");
 		//                                  ^complete test.model
 
+		// Test method name completion
+		const result2 = await this.orm.call("test.model", "another_method");
+		//                                                  ^complete another_method
+
 		// Test method name completion - list all methods
-		const result2 = await this.orm.call("test.model", "");
+		const result3 = await this.orm.call("test.model", "");
 		//                                                ^complete another_method test_method
 	}
 }

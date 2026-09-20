@@ -10,11 +10,11 @@ class TestModel(Model):
 
         # Test completion for self.env.u
         u = self.env.u
-        #            ^complete uid user
+        #             ^complete uid user
 
         # Test completion for self.env.c
         c = self.env.c
-        #            ^complete companies company context cr
+        #             ^complete companies company context cr
 
         # Test type for self.env.user
         user2 = self.env.user

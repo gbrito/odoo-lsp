@@ -524,6 +524,24 @@ impl Backend {
 									});
 									break 'match_;
 								}
+								"config_parameter" => {
+									if desc_value.kind() != "string" {
+										continue;
+									}
+									let range = desc_value.byte_range().shrink(1);
+									let needle = &contents[range.clone()][..offset - range.start];
+									let mut items = MaxVec::new(completions_limit);
+									self.index.complete_config_parameter(
+										needle,
+										range.map_unit(ByteOffset),
+										rope,
+										&mut items,
+									)?;
+									return Ok(Some(CompletionResponse::List(CompletionList {
+										is_incomplete: !items.has_space(),
+										items: items.into_inner(),
+									})));
+								}
 								_ => {}
 								}
 							}
@@ -535,6 +553,17 @@ impl Backend {
 								field_descriptor_in_offset = Some((descriptor, desc_value));
 							}
 						}
+						Some(PyCompletions::ConfigParameter) if range.contains_end(offset) => {
+							let range = range.shrink(1);
+							let needle = &contents[range.clone()][..offset - range.start];
+							let mut items = MaxVec::new(completions_limit);
+							self.index
+								.complete_config_parameter(needle, range.map_unit(ByteOffset), rope, &mut items)?;
+							return Ok(Some(CompletionResponse::List(CompletionList {
+								is_incomplete: !items.has_space(),
+								items: items.into_inner(),
+							})));
+						}
 						Some(PyCompletions::Depends)
 						| Some(PyCompletions::MappedTarget)
 						| Some(PyCompletions::XmlId)
@@ -542,6 +571,7 @@ impl Backend {
 						| Some(PyCompletions::Scope)
 						| Some(PyCompletions::ReadFn)
 						| Some(PyCompletions::FieldType)
+						| Some(PyCompletions::ConfigParameter)
 						| None => {}
 					}
 				}
@@ -799,7 +829,7 @@ impl Backend {
 							&& let Type::DictBag(dict) = type_cache().resolve(tid)
 						{
 							let mut items = MaxVec::new(completions_limit);
-							let dict = dict.iter().flat_map(|(key, _)| match key {
+							let dict = dict.splay().iter().flat_map(|(key, _)| match key {
 								DictKey::String(str) => Some(str.to_string()),
 								_ => None,
 							});
@@ -1063,7 +1093,7 @@ impl Backend {
 	/// 
 	/// This is an enhanced version that returns detailed context about whether
 	/// the cursor is in field, operator, or value position.
-	fn find_domain_completion_context_full<'a>(
+	pub(super) fn find_domain_completion_context_full<'a>(
 		&self,
 		domain_node: Node<'a>,
 		offset: usize,

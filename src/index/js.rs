@@ -14,7 +14,7 @@ use crate::component::{ComponentTemplate, PropDescriptor, PropType};
 use crate::hook::{HookArgs, HookUsage, ServiceDefinition};
 use crate::index::{_I, PathSymbol};
 use crate::utils::{ByteOffset, MinLoc, RangeExt, js_parser, rope_conv, span_conv};
-use crate::{ImStr, dig, errloc, format_loc, ok};
+use crate::{ImStr, dig, errloc, format_loc, ok, test_utils};
 
 use super::{_R, Component, ComponentName, Output, TemplateName};
 
@@ -163,10 +163,10 @@ query! {
       . (_)? @FIRST_ARG)) @HOOK_CALL)
 }
 
-pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<Output> {
+pub(super) fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<Output> {
 	let path = PathSymbol::strip_root(root, &pathbuf);
-	let contents = ok!(tokio::fs::read(&pathbuf).await, "Could not read {:?}", pathbuf);
-	let rope = ropey::Rope::from(String::from_utf8_lossy(&contents));
+	let contents = ok!(test_utils::fs::read_to_string(&pathbuf), "Could not read {:?}", pathbuf);
+	let rope = ropey::Rope::from_str(&contents);
 	let rope = rope.slice(..);
 	let mut parser = js_parser();
 	let ast = parser.parse(&contents, None).ok_or_else(|| errloc!("AST not parsed"))?;
@@ -180,12 +180,12 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 	{
 		let query = JsQuery::query();
 		let mut cursor = QueryCursor::new();
-		let mut matches = cursor.matches(query, ast.root_node(), contents.as_slice());
+		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut component = match match_.captures.first() {
 				Some(first) if first.index == JsQuery::Name as u32 => {
-					let name = String::from_utf8_lossy(&contents[first.node.byte_range()]);
-					let name = _I(&name);
+					let name = &contents[first.node.byte_range()];
+					let name = _I(name);
 					let component = components.entry(name.into()).or_default();
 					if component.location.is_none() {
 						component.location = Some(MinLoc {
@@ -207,7 +207,7 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 						if capture.node.kind() == "string" {
 							range = range.shrink(1);
 						}
-						let prop = String::from_utf8_lossy(&contents[range.clone()]);
+						let prop = &contents[range.clone()];
 						let prop = _I(prop).into_usize();
 						let entry = match component.props.entry(prop as _) {
 							Entry::Occupied(entry) => entry.into_mut(),
@@ -225,14 +225,14 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 					}
 					Some(JsQuery::Parent) => {
 						let Some(component) = &mut component else { continue };
-						let parent = String::from_utf8_lossy(&contents[capture.node.byte_range()]);
+						let parent = &contents[capture.node.byte_range()];
 						let parent = _I(parent);
 						component.ancestors.push(parent.into());
 					}
 					Some(JsQuery::TemplateName) => {
 						let Some(component) = &mut component else { continue };
-						let name = String::from_utf8_lossy(&contents[capture.node.byte_range().shrink(1)]);
-						let name = _I(&name);
+						let name = &contents[capture.node.byte_range().shrink(1)];
+						let name = _I(name);
 						component.template = Some(ComponentTemplate::Name(name.into()));
 					}
 					Some(JsQuery::TemplateInline) => {
@@ -242,8 +242,8 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 					}
 					Some(JsQuery::Subcomponent) => {
 						let Some(component) = &mut component else { continue };
-						let subcomponent = String::from_utf8_lossy(&contents[capture.node.byte_range()]);
-						let subcomponent = _I(&subcomponent);
+						let subcomponent = &contents[capture.node.byte_range()];
+						let subcomponent = _I(subcomponent);
 						component.subcomponents.push(subcomponent.into());
 					}
 					Some(JsQuery::RegistryItem) => {
@@ -251,14 +251,14 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 							continue;
 						};
 						let range = capture.node.byte_range().shrink(1);
-						let field = String::from_utf8_lossy(&contents[range]);
+						let field = &contents[range];
 						let loc = MinLoc {
 							path,
 							range: span_conv(capture.node.range()),
 						};
 						match registry_category_of_callee(registry, &contents) {
-							Some(b"fields") => widgets.push((ImStr::from(field.as_ref()), loc)),
-							Some(b"actions") => actions.push((ImStr::from(field.as_ref()), loc)),
+							Some("fields") => widgets.push((ImStr::from(field), loc)),
+							Some("actions") => actions.push((ImStr::from(field), loc)),
 							Some(_) | None => {}
 						}
 					}
@@ -272,7 +272,7 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 	{
 		let query = ServiceRegistryQuery::query();
 		let mut cursor = QueryCursor::new();
-		let mut matches = cursor.matches(query, ast.root_node(), contents.as_slice());
+		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut registry_call_node = None;
 			let mut service_name_node = None;
@@ -297,19 +297,19 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 			let Some(registry_call) = registry_call_node else { continue };
 			let Some(service_name) = service_name_node else { continue };
 
-			if registry_category_of_callee(registry_call, &contents) != Some(b"services") {
+			if registry_category_of_callee(registry_call, &contents) != Some("services") {
 				continue;
 			}
 
 			let name_range = service_name.byte_range().shrink(1);
-			let name = String::from_utf8_lossy(&contents[name_range]);
+			let name = &contents[name_range];
 			let loc = MinLoc {
 				path,
 				range: span_conv(service_name.range()),
 			};
 
 			let mut service = ServiceDefinition {
-				name: ImStr::from(name.as_ref()),
+				name: ImStr::from(name),
 				location: Some(loc),
 				dependencies: Vec::new(),
 				async_methods: Vec::new(),
@@ -330,7 +330,7 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 	{
 		let query = HookUsageQuery::query();
 		let mut cursor = QueryCursor::new();
-		let mut matches = cursor.matches(query, ast.root_node(), contents.as_slice());
+		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut hook_call_node = None;
 			let mut hook_name_node = None;
@@ -358,14 +358,14 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 			let Some(hook_call) = hook_call_node else { continue };
 			let Some(hook_name) = hook_name_node else { continue };
 
-			let hook_name_str = String::from_utf8_lossy(&contents[hook_name.byte_range()]);
+			let hook_name_str = &contents[hook_name.byte_range()];
 			let loc = MinLoc {
 				path,
 				range: span_conv(hook_call.range()),
 			};
 
 			// Parse hook arguments based on hook type
-			let args = parse_hook_args(&hook_name_str, first_arg_node, &contents);
+			let args = parse_hook_args(hook_name_str, first_arg_node, &contents);
 
 			// Extract service and ref names for component tracking
 			let (service_name, ref_name) = match &args {
@@ -375,12 +375,12 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 			};
 
 			let variable = assign_target_node.map(|node| {
-				let var_name = String::from_utf8_lossy(&contents[node.byte_range()]);
-				ImStr::from(var_name.as_ref())
+				let var_name = &contents[node.byte_range()];
+				ImStr::from(var_name)
 			});
 
 			let hook_usage = HookUsage {
-				hook_name: ImStr::from(hook_name_str.as_ref()),
+				hook_name: ImStr::from(hook_name_str),
 				location: loc,
 				variable,
 				args,
@@ -413,7 +413,7 @@ pub(super) async fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<
 }
 
 /// Parse service definition object to extract async methods and dependencies
-fn parse_service_definition(node: Node, contents: &[u8], service: &mut ServiceDefinition) {
+fn parse_service_definition(node: Node, contents: &str, service: &mut ServiceDefinition) {
 	if node.kind() != "object" {
 		// Could be an identifier referencing a service definition
 		return;
@@ -434,26 +434,26 @@ fn parse_service_definition(node: Node, contents: &[u8], service: &mut ServiceDe
 		let key_name = &contents[key_range];
 
 		match key_name {
-			b"async" => {
+			"async" => {
 				// async: ["method1", "method2"] or async: true
 				if value.kind() == "array" {
 					for item in value.named_children(&mut value.walk()) {
 						if item.kind() == "string" {
 							let method_range = item.byte_range().shrink(1);
-							let method = String::from_utf8_lossy(&contents[method_range]);
-							service.async_methods.push(ImStr::from(method.as_ref()));
+							let method = &contents[method_range];
+							service.async_methods.push(ImStr::from(method));
 						}
 					}
 				}
 			}
-			b"dependencies" => {
+			"dependencies" => {
 				// dependencies: ["service1", "service2"]
 				if value.kind() == "array" {
 					for item in value.named_children(&mut value.walk()) {
 						if item.kind() == "string" {
 							let dep_range = item.byte_range().shrink(1);
-							let dep = String::from_utf8_lossy(&contents[dep_range]);
-							service.dependencies.push(ImStr::from(dep.as_ref()));
+							let dep = &contents[dep_range];
+							service.dependencies.push(ImStr::from(dep));
 						}
 					}
 				}
@@ -464,7 +464,7 @@ fn parse_service_definition(node: Node, contents: &[u8], service: &mut ServiceDe
 }
 
 /// Parse hook arguments based on hook type
-fn parse_hook_args(hook_name: &str, first_arg: Option<Node>, contents: &[u8]) -> HookArgs {
+fn parse_hook_args(hook_name: &str, first_arg: Option<Node>, contents: &str) -> HookArgs {
 	let Some(arg) = first_arg else {
 		return HookArgs::None;
 	};
@@ -472,20 +472,20 @@ fn parse_hook_args(hook_name: &str, first_arg: Option<Node>, contents: &[u8]) ->
 	match hook_name {
 		"useService" => {
 			if arg.kind() == "string" {
-				let service_name = String::from_utf8_lossy(&contents[arg.byte_range().shrink(1)]);
-				return HookArgs::Service(ImStr::from(service_name.as_ref()));
+				let service_name = &contents[arg.byte_range().shrink(1)];
+				return HookArgs::Service(ImStr::from(service_name));
 			}
 		}
 		"useRef" | "useForwardRefToParent" => {
 			if arg.kind() == "string" {
-				let ref_name = String::from_utf8_lossy(&contents[arg.byte_range().shrink(1)]);
-				return HookArgs::Ref(ImStr::from(ref_name.as_ref()));
+				let ref_name = &contents[arg.byte_range().shrink(1)];
+				return HookArgs::Ref(ImStr::from(ref_name));
 			}
 		}
 		"useHotkey" => {
 			if arg.kind() == "string" {
-				let hotkey = String::from_utf8_lossy(&contents[arg.byte_range().shrink(1)]);
-				return HookArgs::Hotkey(ImStr::from(hotkey.as_ref()));
+				let hotkey = &contents[arg.byte_range().shrink(1)];
+				return HookArgs::Hotkey(ImStr::from(hotkey));
 			}
 		}
 		"useBus" => {
@@ -496,9 +496,9 @@ fn parse_hook_args(hook_name: &str, first_arg: Option<Node>, contents: &[u8]) ->
 					let mut idx = 0;
 					for child in parent.named_children(&mut parent.walk()) {
 						if idx == 1 && child.kind() == "string" {
-							let event = String::from_utf8_lossy(&contents[child.byte_range().shrink(1)]);
+							let event = &contents[child.byte_range().shrink(1)];
 							return HookArgs::Bus {
-								event: Some(ImStr::from(event.as_ref())),
+								event: Some(ImStr::from(event)),
 							};
 						}
 						idx += 1;
@@ -520,7 +520,7 @@ fn parse_hook_args(hook_name: &str, first_arg: Option<Node>, contents: &[u8]) ->
 }
 
 /// Find the containing component class for a hook call
-fn find_containing_component(node: Node, contents: &[u8]) -> Option<Spur> {
+fn find_containing_component(node: Node, contents: &str) -> Option<Spur> {
 	let mut current = node.parent();
 	while let Some(parent) = current {
 		if parent.kind() == "class_body" {
@@ -530,10 +530,10 @@ fn find_containing_component(node: Node, contents: &[u8]) -> Option<Spur> {
 					// Find the identifier child
 					for child in class_decl.named_children(&mut class_decl.walk()) {
 						if child.kind() == "identifier" {
-							let name = String::from_utf8_lossy(&contents[child.byte_range()]);
+							let name = &contents[child.byte_range()];
 							// Only consider classes starting with uppercase (components)
 							if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-								return Some(_I(&name));
+								return Some(_I(name));
 							}
 							break;
 						}
@@ -546,7 +546,7 @@ fn find_containing_component(node: Node, contents: &[u8]) -> Option<Spur> {
 	None
 }
 
-fn parse_prop_type(node: Node, contents: &[u8], seed: Option<PropType>) -> PropType {
+fn parse_prop_type(node: Node, contents: &str, seed: Option<PropType>) -> PropType {
 	let mut type_ = seed.unwrap_or_default();
 	if node.kind() == "array" {
 		// TODO: Is this correct?
@@ -557,7 +557,7 @@ fn parse_prop_type(node: Node, contents: &[u8], seed: Option<PropType>) -> PropT
 		return type_;
 	}
 
-	fn parse_identifier_prop(node: Node, contents: &[u8], mut type_: PropType) -> PropType {
+	fn parse_identifier_prop(node: Node, contents: &str, mut type_: PropType) -> PropType {
 		debug_assert_eq!(
 			node.kind(),
 			"identifier",
@@ -565,12 +565,12 @@ fn parse_prop_type(node: Node, contents: &[u8], seed: Option<PropType>) -> PropT
 			node.kind()
 		);
 		match &contents[node.byte_range()] {
-			b"String" => type_.insert(PropType::String),
-			b"Number" => type_.insert(PropType::Number),
-			b"Boolean" => type_.insert(PropType::Boolean),
-			b"Object" => type_.insert(PropType::Object),
-			b"Function" => type_.insert(PropType::Function),
-			b"Array" => type_.insert(PropType::Array),
+			"String" => type_.insert(PropType::String),
+			"Number" => type_.insert(PropType::Number),
+			"Boolean" => type_.insert(PropType::Boolean),
+			"Object" => type_.insert(PropType::Object),
+			"Function" => type_.insert(PropType::Function),
+			"Array" => type_.insert(PropType::Array),
 			_ => {}
 		}
 		type_
@@ -595,10 +595,10 @@ fn parse_prop_type(node: Node, contents: &[u8], seed: Option<PropType>) -> PropT
 			}
 			let value = prop.next_named_sibling().unwrap();
 			match &contents[range] {
-				b"type" => {
+				"type" => {
 					type_ = parse_prop_type(value, contents, None);
 				}
-				b"optional" if value.kind() == "true" => {
+				"optional" if value.kind() == "true" => {
 					type_.insert(PropType::Optional);
 				}
 				// TODO: Handle 'shape'
@@ -650,16 +650,16 @@ impl ComponentIndex {
 }
 
 /// - `node`: A tree-sitter [Node] from a JS AST
-fn registry_category_of_callee<'text>(mut callee: Node, contents: &'text [u8]) -> Option<&'text [u8]> {
+fn registry_category_of_callee<'text>(mut callee: Node, contents: &'text str) -> Option<&'text str> {
 	loop {
 		// callee ?= registry.category($category)
 		if callee.kind() == "call_expression"
 			&& let Some(registry_category) = dig!(callee, member_expression)
 			&& let Some(registry) = dig!(registry_category, identifier)
-			&& b"registry" == &contents[registry.byte_range()]
-			&& let Some(prop_category) = dig!(registry_category, property_identifier(1))
-			&& b"category" == &contents[prop_category.byte_range()]
-			&& let Some(category_node) = dig!(callee, arguments(1).string)
+			&& "registry" == &contents[registry.byte_range()]
+			&& let Some(prop_category) = dig!(registry_category, property_identifier[1])
+			&& "category" == &contents[prop_category.byte_range()]
+			&& let Some(category_node) = dig!(callee, arguments[1].string)
 		{
 			return Some(&contents[category_node.byte_range().shrink(1)]);
 		}
@@ -677,18 +677,18 @@ mod tests {
 	#[test]
 	fn test_registry_category_of_callee() {
 		let mut parser = js_parser();
-		let contents = br#"registry.category("fields")"#;
+		let contents = r#"registry.category("fields")"#;
 		let ast = parser.parse(contents, None).unwrap();
 		let call = dig!(ast.root_node(), expression_statement.call_expression).unwrap();
-		assert_eq!(registry_category_of_callee(call, contents), Some(b"fields".as_slice()));
+		assert_eq!(registry_category_of_callee(call, contents), Some("fields"));
 	}
 
 	#[test]
 	fn test_registry_category_of_callee_nested() {
 		let mut parser = js_parser();
-		let contents = br#"registry.category("fields").add("foobar").add("barbaz")"#;
+		let contents = r#"registry.category("fields").add("foobar").add("barbaz")"#;
 		let ast = parser.parse(contents, None).unwrap();
 		let call = dig!(ast.root_node(), expression_statement.call_expression).expect(r#"$.add("barbaz")"#);
-		assert_eq!(registry_category_of_callee(call, contents), Some(b"fields".as_slice()));
+		assert_eq!(registry_category_of_callee(call, contents), Some("fields"));
 	}
 }

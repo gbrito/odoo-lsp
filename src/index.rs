@@ -20,7 +20,7 @@ use xmlparser::{Token, Tokenizer};
 use crate::prelude::*;
 
 pub use crate::component::{Component, ComponentName};
-use crate::model::{FunctionIndex, Model, ModelBaseType, ModelIndex, ModelLocation, ModelType};
+use crate::model::{BASE_MODEL, FunctionIndex, Model, ModelBaseType, ModelIndex, ModelLocation, ModelType};
 use crate::record::{Record, RecordMetadata};
 use crate::template::{NewTemplate, gather_templates};
 pub use crate::template::{Template, TemplateName};
@@ -89,6 +89,16 @@ pub struct Index {
 	/// Known hook definitions (built-in + discovered)
 	#[default(_code = "crate::hook::HookIndex::with_builtins()")]
 	pub hooks: crate::hook::HookIndex,
+	/// ir.config_parameter key -> definition sites (XML records, config_parameter= kwargs, set_param() calls)
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub config_parameters: DashMap<ImStr, Vec<MinLoc>>,
+	/// Modules claimed (marked `loaded`) by a [`load_module`](Self::load_module) call that is still
+	/// indexing them. Request handlers run in parallel, so another call depending on one of these
+	/// must wait for [`modules_indexed`](Self::modules_indexed) instead of treating it as ready.
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) loading_modules: DashMap<ModuleName, ()>,
+	/// Notified whenever entries leave [`loading_modules`](Self::loading_modules).
+	pub(crate) modules_indexed: tokio::sync::Notify,
 	/// Tracks auto_install modules that couldn't be loaded due to missing dependencies
 	/// Maps module_name -> list of missing dependencies with their dependency chains
 	#[default(_code = "DashMap::with_shard_amount(4)")]
@@ -121,6 +131,7 @@ enum Output {
 		models: Vec<Model>,
 		functions: Vec<NewFunction>,
 		routes: Vec<controller::ControllerRoute>,
+		config_parameters: Vec<(ImStr, MinLoc)>,
 	},
 	JsItems {
 		components: HashMap<ComponentName, Component>,
@@ -134,13 +145,28 @@ enum Output {
 }
 
 impl Index {
+	pub fn insert_config_parameters(&self, entries: impl IntoIterator<Item = (ImStr, MinLoc)>) {
+		for (key, loc) in entries {
+			self.config_parameters.entry(key).or_default().push(loc);
+		}
+	}
+	pub fn remove_config_parameters_of_path(&self, path: PathSymbol) {
+		self.config_parameters.retain(|_, locs| {
+			locs.retain(|loc| loc.path != path);
+			!locs.is_empty()
+		});
+	}
 	pub fn delete_marked_entries(&self) {
 		self.records.retain(|_, record| !record.deleted);
 		self.models.retain(|_, model| !model.deleted);
 
+		// Snapshot the surviving keys first. Calling `contains_key` (a shard read-lock)
+		// while `iter_mut()` holds that same shard's write-lock deadlocks reentrantly as
+		// soon as both land on the same shard — near-certain with only 4 shards.
+		let live = self.models.iter().map(|entry| *entry.key()).collect::<HashSet<_>>();
 		for mut model in self.models.iter_mut() {
 			let before = model.ancestors.len();
-			model.ancestors.retain(|key| self.models.contains_key(key));
+			model.ancestors.retain(|key| live.contains(key));
 			if model.ancestors.len() != before {
 				model.fields = None;
 				model.methods = None;
@@ -319,6 +345,27 @@ impl Index {
 		dependencies
 	}
 
+	pub fn lacks_dependency(&self, module: ModuleName, owner: ModuleName) -> bool {
+		let declared = self.resolve_transitive_dependencies(module);
+		!declared.contains(&owner) && declared.iter().all(|&module| self.is_module_available(module))
+	}
+
+	pub fn is_module_available(&self, module: ModuleName) -> bool {
+		self.roots.iter().any(|root| root.contains_key(&module))
+	}
+
+	pub fn module_of_record(&self, xml_id: &str) -> Option<ModuleName> {
+		let key = _G(xml_id)?;
+		Some(self.records.get(&RecordId::from(key))?.module)
+	}
+
+	pub fn module_of_template(&self, name: &str) -> Option<ModuleName> {
+		let key = _G(name)?;
+		let template = self.templates.get(&TemplateName::from(key))?;
+		let location = template.location.as_ref()?.path.to_path();
+		self.find_module_of(&location)
+	}
+
 	/// Find the dependency chain from source module to target module
 	/// Returns None if no path exists, or Some(path) where path includes both source and target
 	fn find_dependency_chain(&self, source: ModuleName, target: ModuleName) -> Option<Vec<ModuleName>> {
@@ -356,7 +403,7 @@ impl Index {
 		let mut modules = HashSet::new();
 
 		for root in self.roots.iter() {
-			for (&module_key, _) in root.iter() {
+			for &module_key in root.keys() {
 				modules.insert(module_key);
 			}
 		}
@@ -368,13 +415,14 @@ impl Index {
 	fn add_implicit_base_dependencies(&self) {
 		let base_key: ModuleName = _I("base").into();
 
+		// Only add implicit base dependencies if base module exists. It may live in another
+		// root than the modules depending on it (e.g. odoo/addons next to custom addons).
+		if !self.roots.iter().any(|root| root.contains_key(&base_key)) {
+			return;
+		}
+
 		for mut root in self.roots.iter_mut() {
 			let modules = root.value_mut();
-
-			// Only add implicit base dependencies if base module exists
-			if !modules.contains_key(&base_key) {
-				continue;
-			}
 
 			// Collect modules that need base dependency
 			let mut updates = Vec::new();
@@ -522,7 +570,7 @@ impl Index {
 			}
 
 			// Read and parse the Python file
-			let Ok(contents) = std::fs::read(&path) else {
+			let Ok(contents) = test_utils::fs::read_to_string(&path) else {
 				continue;
 			};
 
@@ -551,21 +599,40 @@ impl Index {
 		false
 	}
 
+	/// Waits until none of `modules` is being indexed by a concurrent [`load_module`](Self::load_module).
+	async fn wait_for_modules(&self, modules: &[ModuleName]) {
+		loop {
+			// register interest before checking, so a notification in between is not lost
+			let indexed = self.modules_indexed.notified();
+			tokio::pin!(indexed);
+			indexed.as_mut().enable();
+			if !modules.iter().any(|module| self.loading_modules.contains_key(module)) {
+				return;
+			}
+			indexed.await;
+		}
+	}
 	async fn load_module(&self, module_name: ModuleName) -> Option<()> {
-		{
+		let already_claimed = {
 			let root = self.find_root_from_module(module_name)?;
 			let root = self.roots.get(&root)?;
 			let path_module = root.get(&module_name)?;
-
-			if path_module.loaded.load(Relaxed) {
-				return None;
-			}
+			path_module.loaded.load(Relaxed)
+		};
+		if already_claimed {
+			// possibly by a concurrent call which is still indexing it
+			self.wait_for_modules(&[module_name]).await;
+			return None;
 		}
 
-		let mut modules = Vec::new();
-		let mut roots = Vec::new();
-		let mut key_to_idx = HashMap::new();
 		let mut visited = std::collections::HashSet::new();
+		// Modules claimed by another, possibly still running, load.
+		let mut claimed_elsewhere: Vec<ModuleName> = Vec::new();
+		// (module_key, root_key, module_dir) for modules that still need loading.
+		// The `roots` shard read-guard is held only while snapshotting these owned
+		// values, so the blocking globwalk below never runs while a `roots` lock is
+		// held — otherwise it would stall any concurrent `add_root` writer.
+		let mut work: Vec<(ModuleName, Spur, PathBuf)> = Vec::new();
 
 		let mut stack = vec![(module_name, false)];
 		while let Some((module_key, deps_done)) = stack.pop() {
@@ -586,32 +653,44 @@ impl Index {
 					}
 				}
 			} else {
-				// All dependencies processed, add to result
+				// All dependencies processed: claim the module and snapshot the data
+				// needed for the (blocking) filesystem walk, then release the guard.
 				for root in self.roots.iter() {
-					if root.contains_key(&module_key) {
-						key_to_idx.insert(module_key, modules.len());
-						modules.push(module_key);
-						roots.push(root);
+					let Some(module) = root.get(&module_key) else {
+						continue;
+					};
+					// Register as in-flight *before* claiming, so nobody can observe `loaded`
+					// without also seeing that indexing has not finished yet.
+					let newly_tracked = self.loading_modules.insert(module_key, ()).is_none();
+					if module.loaded.compare_exchange(false, true, Relaxed, Relaxed) != Ok(false) {
+						if newly_tracked {
+							self.loading_modules.remove(&module_key);
+						}
+						claimed_elsewhere.push(module_key);
 						break;
 					}
+					let root_display = root.key().to_string_lossy();
+					let root_key = _I(&root_display);
+					let module_dir = Path::new(&*root_display).join(&module.path);
+					work.push((module_key, root_key, module_dir));
+					break;
 				}
 			}
 		}
 
-		let mut outputs = tokio::task::JoinSet::new();
-		for (module_key, root) in modules.into_iter().zip(roots.into_iter()) {
-
-			let root_display = root.key().to_string_lossy();
-			let root_key = _I(&root_display);
-			let module = root
-				.get(&module_key)
-				.expect(format_loc!("module must already be present by now"));
-			if module.loaded.compare_exchange(false, true, Relaxed, Relaxed) != Ok(false) {
-				continue;
+		// Runs on every exit path (including cancellation), otherwise waiters would hang.
+		let claimed = work.iter().map(|(module_key, ..)| *module_key).collect::<Vec<_>>();
+		let indexing = scopeguard::guard(claimed, |claimed| {
+			for module_key in claimed {
+				self.loading_modules.remove(&module_key);
 			}
+			self.modules_indexed.notify_waiters();
+		});
 
+		let mut outputs = tokio::task::JoinSet::new();
+		for (module_key, root_key, module_dir) in work {
+			trace!("{} depends on {}", _R(module_name), _R(module_key));
 			info!("{} depends on {}", _R(module_name), _R(module_key));
-			let module_dir = Path::new(&*root_display).join(&module.path);
 			if let Ok(xmls) = globwalk::glob_builder(format!("{}/**/*.xml", module_dir.display()))
 				.file_type(FileType::FILE | FileType::SYMLINK)
 				.follow_links(true)
@@ -619,7 +698,8 @@ impl Index {
 			{
 				for xml in xmls {
 					let Ok(xml) = xml else { continue };
-					outputs.spawn(add_root_xml(root_key, xml.path().to_path_buf(), module_key));
+					let xml_path = xml.path().to_path_buf();
+					outputs.spawn_blocking(move || add_root_xml(root_key, xml_path, module_key));
 				}
 			}
 			if let Ok(pys) = globwalk::glob_builder(format!("{}/**/*.py", module_dir.display()))
@@ -636,8 +716,13 @@ impl Index {
 						}
 					};
 					let path = py.path().to_path_buf();
-					outputs.spawn(add_root_py(root_key, path, module_key));
+					outputs.spawn_blocking(move || add_root_py(root_key, path, module_key));
 				}
+			}
+			if _R(module_key) == BASE_MODEL
+				&& let Some(orm_source) = find_orm_source(&module_dir)
+			{
+				outputs.spawn_blocking(move || add_base_model(orm_source));
 			}
 			if let Ok(scripts) = globwalk::glob_builder(format!("{}/**/*.js", module_dir.display()))
 				.file_type(FileType::FILE | FileType::SYMLINK)
@@ -647,7 +732,7 @@ impl Index {
 				for js in scripts {
 					let Ok(js) = js else { continue };
 					let path = js.path().to_path_buf();
-					outputs.spawn(js::add_root_js(root_key, path));
+					outputs.spawn_blocking(move || js::add_root_js(root_key, path));
 				}
 			}
 			// Index security CSV files (ir.model.access.csv)
@@ -689,23 +774,34 @@ impl Index {
 					metadata,
 					templates,
 				} => {
-					self.records.append(records.into_iter().zip(metadata.into_iter()));
+					self.insert_config_parameters(metadata.iter().flatten().filter_map(|meta| match meta {
+						RecordMetadata::ConfigParameterKey { key, location } => Some((key.clone(), location.clone())),
+						_ => None,
+					}));
+					self.records.append(records.into_iter().zip(metadata));
 					self.templates.append(templates);
 				}
-			Output::Models { path, models, functions, routes } => {
-				self.models.append(path, false, &models);
-				// Index functions
-				use crate::model::Function;
-				self.functions.append(
+				Output::Models {
 					path,
-					functions.into_iter().map(|f| {
-						let name_sym: Symbol<Function> = _I(&f.name).into();
-						(name_sym, f.location)
-					}),
-				);
-				// Index controller routes
-				for route in routes {
-					self.routes.insert(route);
+					models,
+					functions,
+					routes,
+					config_parameters,
+				} => {
+					self.models.append(path, false, &models);
+					self.insert_config_parameters(config_parameters);
+					// Index functions
+					use crate::model::Function;
+					self.functions.append(
+						path,
+						functions.into_iter().map(|f| {
+							let name_sym: Symbol<Function> = _I(&f.name).into();
+							(name_sym, f.location)
+						}),
+					);
+					// Index controller routes
+					for route in routes {
+						self.routes.insert(route);
 				}
 			}
 			Output::JsItems {
@@ -734,6 +830,11 @@ impl Index {
 				}
 			}
 		}
+
+		// Everything claimed here is indexed now; then make sure our other dependencies,
+		// claimed by concurrent loads, are as well. Releasing first rules out circular waits.
+		drop(indexing);
+		self.wait_for_modules(&claimed_elsewhere).await;
 
 		// After loading all requested modules, check for auto_install modules
 		let mut all_loaded_modules = HashSet::new();
@@ -1088,10 +1189,13 @@ fn parse_manifest_info(manifest: &Path) -> anyhow::Result<ManifestInfo> {
 	})
 }
 
-async fn add_root_xml(root: Spur, path: PathBuf, module_name: ModuleName) -> anyhow::Result<Output> {
+fn add_root_xml(root: Spur, path: PathBuf, module_name: ModuleName) -> anyhow::Result<Output> {
 	let path_uri = PathSymbol::strip_root(root, &path);
-	let file = ok!(tokio::fs::read(&path).await, "Could not read {}", path.display());
-	let file = String::from_utf8_lossy(&file);
+	let file = ok!(
+		test_utils::fs::read_to_string(&path),
+		"Could not read {}",
+		path.display()
+	);
 	let mut reader = Tokenizer::from(file.as_ref());
 	let mut records = vec![];
 	let mut metadata = vec![];
@@ -1129,6 +1233,12 @@ async fn add_root_xml(root: Spur, path: PathBuf, module_name: ModuleName) -> any
 				}
 				"templates" => {
 					gather_templates(path_uri, &mut reader, rope, &mut templates, false)?;
+				}
+				"function" => {
+					for (record, meta) in Record::from_update_xmlids(module_name, path_uri, &mut reader, rope) {
+						records.push(record);
+						metadata.push(meta);
+					}
 				}
 				_ => {}
 			},
@@ -1365,21 +1475,127 @@ query! {
   (#eq? @_route "route"))
 }
 
-async fn add_root_py(root: Spur, path: PathBuf, module: ModuleName) -> anyhow::Result<Output> {
-	let contents = ok!(tokio::fs::read(&path).await, "Could not read {}", path.display());
-
-	let path = PathSymbol::strip_root(root, &path);
-	let models = index_models(&contents)?;
-	let functions = index_functions(&contents, path).unwrap_or_default();
-	let routes = index_controllers(&contents, path, module).unwrap_or_default();
-	Ok(Output::Models { path, models, functions, routes })
+#[rustfmt::skip]
+query! {
+	BaseModelQuery(Class);
+((class_definition (identifier) @_BaseModel) @CLASS
+  (#eq? @_BaseModel "BaseModel"))
 }
 
-pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
-	let mut parser = python_parser();
+#[rustfmt::skip]
+query! {
+	ConfigParameterQuery(Key);
+
+((call
+  (attribute (_) (identifier) @_set_param)
+  (argument_list . (string) @KEY))
+  (#eq? @_set_param "set_param"))
+
+((keyword_argument
+  (identifier) @_config_parameter
+  (string) @KEY)
+  (#eq? @_config_parameter "config_parameter"))
+}
+
+fn add_root_py(root: Spur, path: PathBuf, module: ModuleName) -> anyhow::Result<Output> {
+	let contents = ok!(
+		test_utils::fs::read_to_string(&path),
+		"Could not read {}",
+		path.display()
+	);
+
+	let path = PathSymbol::strip_root(root, &path);
+	// Parse once: this runs for every Python file of every loaded module.
+	let ast = parse_python(&contents)?;
+	let (models, config_parameters) = index_models_with_config_parameters_in(&ast, &contents)?;
+	let config_parameters = config_parameters
+		.into_iter()
+		.map(|(key, range)| (key, MinLoc { path, range }))
+		.collect();
+	let functions = index_functions_in(&ast, contents.as_bytes(), path).unwrap_or_default();
+	let routes = index_controllers_in(&ast, contents.as_bytes(), path, module).unwrap_or_default();
+	Ok(Output::Models {
+		path,
+		models,
+		functions,
+		routes,
+		config_parameters,
+	})
+}
+
+fn find_orm_source(base_module_dir: &Path) -> Option<PathBuf> {
+	let package = base_module_dir.parent()?.parent()?;
+	[package.join("models.py"), package.join("orm").join("models.py")]
+		.into_iter()
+		.find(|candidate| candidate.is_file())
+}
+
+fn add_base_model(path: PathBuf) -> anyhow::Result<Output> {
+	let contents = ok!(
+		test_utils::fs::read_to_string(&path),
+		"Could not read {}",
+		path.display()
+	);
+	let root = _I(path.parent().unwrap_or(&path).to_string_lossy());
+	Ok(Output::Models {
+		path: PathSymbol::strip_root(root, &path),
+		models: index_base_model(&contents)?,
+		functions: vec![],
+		routes: vec![],
+		config_parameters: vec![],
+	})
+}
+
+fn index_base_model(contents: &str) -> anyhow::Result<Vec<Model>> {
+	let mut parser = tree_sitter::Parser::new();
+	parser.set_language(&tree_sitter_python::LANGUAGE.into())?;
 	let ast = parser
 		.parse(contents, None)
 		.ok_or_else(|| anyhow!("{} AST not parsed", loc!()))?;
+
+	let mut cursor = QueryCursor::new();
+	let mut matches = cursor.matches(BaseModelQuery::query(), ast.root_node(), contents.as_bytes());
+	let mut models = vec![];
+	while let Some(match_) = matches.next() {
+		for class in match_.nodes_for_capture_index(BaseModelQuery::Class as _) {
+			models.push(Model {
+				type_: ModelType::Inherit(vec![BASE_MODEL.into()]),
+				range: span_conv(class.range()),
+				byte_range: class.byte_range().map_unit(ByteOffset),
+				// `BaseModel` itself is never persisted
+				base_type: ModelBaseType::AbstractModel,
+			});
+		}
+	}
+	Ok(models)
+}
+
+pub fn index_models(contents: &str) -> anyhow::Result<Vec<Model>> {
+	Ok(index_models_with_config_parameters(contents)?.0)
+}
+
+/// An `ir.config_parameter` key and the range of its defining string literal.
+pub type ConfigParameterDef = (ImStr, Range);
+
+/// Also collects `ir.config_parameter` keys defined by `set_param('key', ..)` calls
+/// and `config_parameter='key'` field kwargs, reusing the same AST.
+pub fn index_models_with_config_parameters(contents: &str) -> anyhow::Result<(Vec<Model>, Vec<ConfigParameterDef>)> {
+	let ast = parse_python(contents)?;
+	index_models_with_config_parameters_in(&ast, contents)
+}
+
+/// Parses a whole Python source file; pair with the `*_in` indexers to parse a file only once.
+pub fn parse_python(contents: &str) -> anyhow::Result<tree_sitter::Tree> {
+	python_parser()
+		.parse(contents, None)
+		.ok_or_else(|| anyhow!("{} AST not parsed", loc!()))
+}
+
+/// [`index_models_with_config_parameters`] on an already parsed `ast` of `contents`.
+pub fn index_models_with_config_parameters_in(
+	ast: &tree_sitter::Tree,
+	contents: &str,
+) -> anyhow::Result<(Vec<Model>, Vec<ConfigParameterDef>)> {
 	let query = ModelQuery::query();
 	let mut cursor = QueryCursor::new();
 
@@ -1387,11 +1603,11 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 	struct NewModel<'a> {
 		range: tree_sitter::Range,
 		byte_range: ByteRange,
-		name: Option<&'a [u8]>,
-		inherits: Vec<&'a [u8]>,
+		name: Option<&'a str>,
+		inherits: Vec<&'a str>,
 		base_type: ModelBaseType,
 	}
-	let mut matches = cursor.matches(query, ast.root_node(), contents);
+	let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
 	while let Some(match_) = matches.next() {
 		let model_node = match_
 			.nodes_for_capture_index(ModelQuery::Model as _)
@@ -1401,17 +1617,14 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 			.nodes_for_capture_index(ModelQuery::Name as _)
 			.next()
 			.ok_or_else(|| errloc!("capture"))?;
-		
+
 		// Get the base class type (Model, TransientModel, AbstractModel)
 		let base_type = match_
 			.nodes_for_capture_index(ModelQuery::BaseClass as _)
 			.next()
-			.map(|node| {
-				let class_name = std::str::from_utf8(&contents[node.byte_range()]).unwrap_or("Model");
-				ModelBaseType::from_class_name(class_name)
-			})
+			.map(|node| ModelBaseType::from_class_name(&contents[node.byte_range()]))
 			.unwrap_or_default();
-		
+
 		let model = models.entry(model_node.id()).or_insert_with(|| NewModel {
 			name: None,
 			range: model_node.range(),
@@ -1420,8 +1633,8 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 			base_type,
 		});
 		match &contents[capture.byte_range()] {
-			b"_name" => {
-				let Some(name_decl) = python_next_named_sibling(capture) else {
+			"_name" => {
+				let Some(name_decl) = capture.python_next_named_sibling() else {
 					continue;
 				};
 				if name_decl.kind() == "string" {
@@ -1432,8 +1645,8 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 					model.name = Some(&contents[name]);
 				}
 			}
-			b"_inherit" => {
-				let Some(inherit_decl) = python_next_named_sibling(capture) else {
+			"_inherit" => {
+				let Some(inherit_decl) = capture.python_next_named_sibling() else {
 					continue;
 				};
 				match inherit_decl.kind() {
@@ -1458,8 +1671,8 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 					}
 				}
 			}
-			b"_inherits" => {
-				let Some(inherit_dict) = python_next_named_sibling(capture) else {
+			"_inherits" => {
+				let Some(inherit_dict) = capture.python_next_named_sibling() else {
 					continue;
 				};
 				if inherit_dict.kind() != "dictionary" {
@@ -1469,7 +1682,7 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 					if pair.kind() != "pair" {
 						continue;
 					}
-					let key = pair.named_child(0).expect("pair node must have a key child");
+					let key = pair.python_nth_named_child::<0>().expect("key");
 					if key.kind() == "string" {
 						model.inherits.push(&contents[key.byte_range().shrink(1)]);
 					}
@@ -1490,11 +1703,7 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 				has_primary = true;
 			}
 		}
-		let inherits = model
-			.inherits
-			.into_iter()
-			.map(|inherit| ImStr::from(String::from_utf8_lossy(inherit).as_ref()))
-			.collect::<Vec<_>>();
+		let inherits = model.inherits.into_iter().map(Into::into).collect::<Vec<_>>();
 		let range = span_conv(model.range);
 		let byte_range = model.byte_range;
 		let base_type = model.base_type;
@@ -1502,9 +1711,9 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 			(false, None) => Some(Model {
 				range,
 				byte_range,
-				base_type,
 				// if _name is not defined and _inherit = [A, B, C], A is considered the inherit base by default
 				type_: ModelType::Inherit(inherits),
+				base_type,
 			}),
 			(true, None) => None,
 			(_, Some(base)) => {
@@ -1512,13 +1721,13 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 					Some(Model {
 						range,
 						byte_range,
-						base_type,
 						type_: ModelType::Inherit(inherits),
+						base_type,
 					})
 				} else {
 					Some(Model {
 						type_: ModelType::Base {
-							name: ImStr::from(String::from_utf8_lossy(base).as_ref()),
+							name: base.into(),
 							ancestors: inherits,
 						},
 						range,
@@ -1529,7 +1738,24 @@ pub fn index_models(contents: &[u8]) -> anyhow::Result<Vec<Model>> {
 			}
 		}
 	});
-	Ok(models.collect())
+	let models = models.collect();
+
+	let query = ConfigParameterQuery::query();
+	let mut cursor = QueryCursor::new();
+	let mut config_parameters = vec![];
+	let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
+	while let Some(match_) = matches.next() {
+		for key_node in match_.nodes_for_capture_index(ConfigParameterQuery::Key as _) {
+			let key = &contents[key_node.byte_range().shrink(1)];
+			// skip f-strings, concatenations and empty keys
+			if key.is_empty() || key.contains(['\'', '"', '{', '}']) {
+				continue;
+			}
+			config_parameters.push((ImStr::from(key), span_conv(key_node.range())));
+		}
+	}
+
+	Ok((models, config_parameters))
 }
 
 /// Struct representing a newly discovered module-level function
@@ -1540,13 +1766,17 @@ pub struct NewFunction {
 
 /// Index module-level functions from Python content
 pub fn index_functions(contents: &[u8], path: PathSymbol) -> anyhow::Result<Vec<NewFunction>> {
+	let ast = python_parser()
+		.parse(contents, None)
+		.ok_or_else(|| anyhow!("{} AST not parsed", loc!()))?;
+	index_functions_in(&ast, contents, path)
+}
+
+/// [`index_functions`] on an already parsed `ast` of `contents`.
+pub fn index_functions_in(ast: &tree_sitter::Tree, contents: &[u8], path: PathSymbol) -> anyhow::Result<Vec<NewFunction>> {
 	use crate::python::ModuleFunction;
 	use tracing::trace;
 
-	let mut parser = python_parser();
-	let ast = parser
-		.parse(contents, None)
-		.ok_or_else(|| anyhow!("{} AST not parsed", loc!()))?;
 	let query = ModuleFunction::query();
 	let mut cursor = QueryCursor::new();
 
@@ -1596,13 +1826,22 @@ pub fn index_controllers(
 	path: PathSymbol,
 	module: ModuleName,
 ) -> anyhow::Result<Vec<controller::ControllerRoute>> {
+	let ast = python_parser()
+		.parse(contents, None)
+		.ok_or_else(|| anyhow!("{} AST not parsed", loc!()))?;
+	index_controllers_in(&ast, contents, path, module)
+}
+
+/// [`index_controllers`] on an already parsed `ast` of `contents`.
+pub fn index_controllers_in(
+	ast: &tree_sitter::Tree,
+	contents: &[u8],
+	path: PathSymbol,
+	module: ModuleName,
+) -> anyhow::Result<Vec<controller::ControllerRoute>> {
 	use controller::{parse_url_params, ControllerRoute};
 	use tracing::trace;
 
-	let mut parser = python_parser();
-	let ast = parser
-		.parse(contents, None)
-		.ok_or_else(|| anyhow!("{} AST not parsed", loc!()))?;
 	let query = RouteQuery::query();
 	let mut cursor = QueryCursor::new();
 
@@ -2275,6 +2514,55 @@ mod tests {
 	}
 
 	#[test]
+	fn test_lacks_dependency() {
+		let index = Index::default();
+		let module = |path: &str, dependencies: Vec<_>| ModuleEntry {
+			path: path.into(),
+			dependencies: dependencies.into_boxed_slice(),
+			auto_install: false,
+			loaded: Default::default(),
+			loaded_dependents: Default::default(),
+		};
+
+		let mine = _I("mine").into();
+		let sale = _I("sale").into();
+		let stock = _I("stock").into();
+
+		let mut modules = HashMap::new();
+		modules.insert(sale, module("sale", vec![]));
+		modules.insert(stock, module("stock", vec![]));
+		modules.insert(mine, module("mine", vec![sale]));
+		index.roots.insert(PathBuf::from("/test/root"), modules);
+
+		assert!(!index.lacks_dependency(mine, mine), "a module may reference itself");
+		assert!(!index.lacks_dependency(mine, sale), "sale is declared");
+		assert!(index.lacks_dependency(mine, stock), "stock is reachable but undeclared");
+	}
+
+	#[test]
+	fn test_lacks_dependency_stays_silent_when_graph_is_incomplete() {
+		let index = Index::default();
+		let mine = _I("mine").into();
+		let unindexed = _I("unindexed").into();
+		let stock = _I("stock").into();
+
+		let mut modules = HashMap::new();
+		modules.insert(
+			mine,
+			ModuleEntry {
+				path: "mine".into(),
+				dependencies: Box::new([unindexed]),
+				auto_install: false,
+				loaded: Default::default(),
+				loaded_dependents: Default::default(),
+			},
+		);
+		index.roots.insert(PathBuf::from("/test/root"), modules);
+
+		assert!(!index.lacks_dependency(mine, stock));
+	}
+
+	#[test]
 	fn test_circular_dependency_handling() {
 		let index = Index::default();
 		let root = PathBuf::from("/test/root");
@@ -2629,7 +2917,7 @@ class Base(models.Model):
 	#[test]
 	fn test_index_query() {
 		let models = index_models(
-			br#"
+			r#"
 class TransifexCodeTranslation(models.Model):
     _name = "transifex.code.translation"
     _description = "Code Translation"
@@ -2644,6 +2932,32 @@ class TransifexCodeTranslation(models.Model):
 				..
 			}]
 		));
+	}
+
+	#[test]
+	fn test_index_config_parameters() {
+		let (_, config_parameters) = super::index_models_with_config_parameters(
+			r#"
+class ResConfigSettings(models.TransientModel):
+    _inherit = "res.config.settings"
+
+    module_foo = fields.Boolean(config_parameter='foo.from_kwarg')
+
+    def frobnicate(self):
+        self.env['ir.config_parameter'].sudo().set_param('foo.from_set_param', '1')
+        self.env['ir.config_parameter'].set_param(f'foo.{dynamic}', '1')
+        key = 'foo.variable'
+        self.env['ir.config_parameter'].set_param(key, '1')
+"#,
+		)
+		.unwrap();
+		let mut keys = config_parameters
+			.iter()
+			.map(|(key, _)| key.as_str())
+			.collect::<Vec<_>>();
+		keys.sort();
+		// f-strings and non-literal keys are not indexed
+		assert_eq!(keys, ["foo.from_kwarg", "foo.from_set_param"]);
 	}
 
 	#[test]
@@ -2839,5 +3153,99 @@ class MyController(http.Controller):
 		}
 
 		assert_eq!(match_count, 1, "RouteQuery should match @http.route decorator");
+	}
+
+	/// A module is marked `loaded` as soon as a `load_module` call claims it, well before it is
+	/// indexed. Concurrent calls depending on it must wait for the indexing to finish instead of
+	/// treating the claim as "ready".
+	#[tokio::test]
+	async fn test_wait_for_modules_being_indexed() {
+		use std::sync::Arc;
+		use std::time::Duration;
+
+		let index = Arc::new(Index::default());
+		let module: super::ModuleName = _I("claimed_but_not_indexed").into();
+
+		// nothing in flight: returns immediately
+		tokio::time::timeout(Duration::from_secs(1), index.wait_for_modules(&[module]))
+			.await
+			.expect("no module is being indexed");
+
+		index.loading_modules.insert(module, ());
+		let waiter = tokio::spawn({
+			let index = Arc::clone(&index);
+			async move { index.wait_for_modules(&[module]).await }
+		});
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		assert!(!waiter.is_finished(), "must wait while the module is still being indexed");
+
+		index.loading_modules.remove(&module);
+		index.modules_indexed.notify_waiters();
+		tokio::time::timeout(Duration::from_secs(1), waiter)
+			.await
+			.expect("must wake up once indexing is done")
+			.unwrap();
+	}
+
+	/// Regression test for a reentrant `DashMap` deadlock in
+	/// [`Index::delete_marked_entries`].
+	///
+	/// The buggy version held `models.iter_mut()`'s shard write-lock while calling
+	/// `models.contains_key(..)` (a shard read-lock) inside the ancestor-retain
+	/// closure. With only 4 shards, an ancestor key on the shard currently being
+	/// iterated caused a read-vs-write deadlock on a single thread. Here every model
+	/// lists every model (itself included) as an ancestor, so the first
+	/// `contains_key` targets the shard the iterator already write-locks — a
+	/// guaranteed hang on the old code. The worker runs on a separate thread with a
+	/// watchdog so a regression fails loudly instead of wedging the whole suite.
+	#[test]
+	fn delete_marked_entries_does_not_deadlock() {
+		use crate::model::{ModelEntry, ModelName};
+		use std::sync::Arc;
+		use std::sync::mpsc;
+		use std::time::Duration;
+
+		let index = Index::default();
+
+		let names: Vec<ModelName> = (0..8)
+			.map(|i| ModelName::from(_I(format!("test.deadlock.model_{i}"))))
+			.collect();
+
+		// Every model keeps ALL names (itself included) as ancestors and is not
+		// deleted, forcing the ancestor-retain pass that re-locks the map.
+		for &name in &names {
+			index.models.insert(
+				name,
+				ModelEntry {
+					ancestors: names.clone(),
+					deleted: false,
+					..Default::default()
+				},
+			);
+		}
+
+		let index = Arc::new(index);
+		let worker = index.clone();
+		let (tx, rx) = mpsc::channel();
+		std::thread::spawn(move || {
+			worker.delete_marked_entries();
+			let _ = tx.send(());
+		});
+
+		match rx.recv_timeout(Duration::from_secs(10)) {
+			Ok(()) => {
+				// Nothing was deleted, so every model's ancestors survive intact.
+				for &name in &names {
+					let entry = index.models.get(&name).expect("model should still be present");
+					assert_eq!(entry.ancestors.len(), names.len(), "live ancestors must be retained");
+				}
+			}
+			Err(mpsc::RecvTimeoutError::Timeout) => {
+				// The worker is wedged on the reentrant shard lock and will never
+				// finish; leaving it detached is fine — the process exits at suite end.
+				panic!("delete_marked_entries deadlocked (reentrant DashMap lock)");
+			}
+			Err(e) => panic!("worker channel error: {e}"),
+		}
 	}
 }

@@ -18,6 +18,9 @@ pub use visitor::PreTravel;
 mod catch_panic;
 pub use catch_panic::CatchPanic;
 
+mod spawn;
+pub use spawn::Spawn;
+
 use crate::index::PathSymbol;
 use crate::prelude::*;
 
@@ -44,22 +47,42 @@ macro_rules! dig {
 	($start:expr, $($rest:tt)+) => {
 		$crate::dig!(@inner Some($start), $($rest)+)
 	};
-	(@inner $node:expr, $kind:ident($idx:literal).$($rest:tt)+) => {
+	(@inner $node:expr, $kind:ident[$idx:literal].$($rest:tt)+) => {
 		$crate::dig!(
 			@inner
-			if let Some(node) = $node && let Some(child) = $crate::utils::python_nth_named_child_matching::<$idx>(node, stringify!($kind)) { Some(child) } else { None },
+			if let Some(node) = $node && let Some(child) = $crate::utils::NodeExt::python_nth_named_child_matching::<$idx>(node, stringify!($kind)) { Some(child) } else { None },
 			$($rest)+
 		)
 	};
 	(@inner $node:expr, $kind:ident.$($rest:tt)+) => {
-		$crate::dig!(@inner $node, $kind(0).$($rest)+)
+		$crate::dig!(@inner $node, $kind[0].$($rest)+)
 	};
-	(@inner $node:expr, $kind:ident($idx:literal)) => {
-		if let Some(node) = $node && let Some(child) = $crate::utils::python_nth_named_child_matching::<$idx>(node, stringify!($kind)) { Some(child) } else { None }
+	(@inner $node:expr, $kind:ident[$idx:literal]) => {
+		if let Some(node) = $node && let Some(child) = $crate::utils::NodeExt::python_nth_named_child_matching::<$idx>(node, stringify!($kind)) { Some(child) } else { None }
 	};
 	(@inner $node:expr, $kind:ident) => {
-		$crate::dig!(@inner $node, $kind(0))
+		$crate::dig!(@inner $node, $kind[0])
 	};
+	(@inner $node:expr, [$idx:literal].$($rest:tt)+) => {
+		$crate::dig!(
+			@inner
+			if let Some(node) = $node && let Some(child) = $crate::utils::NodeExt::python_nth_named_child::<$idx>(node) { Some(child) } else { None },
+			$($rest)+
+		)
+	};
+	(@inner $node:expr, [$idx:literal]) => {
+		if let Some(node) = $node && let Some(child) = $crate::utils::NodeExt::python_nth_named_child::<$idx>(node) { Some(child) } else { None }
+	};
+	(@inner $node:expr, :$field:ident.$($rest:tt)+) => {
+		$crate::dig!(
+			@inner
+			if let Some(node) = $node && let Some(child) = node.child_by_field_name(stringify!($field)) { Some(child) } else { None },
+			$($rest)+
+		)
+	};
+	(@inner $node:expr, :$field:ident) => {
+		if let Some(node) = $node && let Some(child) = node.child_by_field_name(stringify!($field)) { Some(child) } else { None }
+	}
 }
 
 /// Early return, with optional message passed to [`format_loc`](crate::format_loc!).
@@ -76,19 +99,21 @@ macro_rules! ok {
 #[macro_export]
 macro_rules! await_did_open_document {
 	($self:expr, $path:expr) => {
+		// Handlers run in parallel, and `did_open` only registers the document after awaiting
+		// the root setup and a client round-trip, so this request may well have overtaken it.
+		$self.documents.await_registered($path).await;
 		let mut blocker = None;
 		{
-			if let Some(document) = $self
-				.document_map
-				.try_get($path)
-				.expect($crate::format_loc!("deadlock"))
+			if let Some(document) = $self.documents.get_blocking($path, $crate::loc!()).await
 				&& document.setup.should_wait()
 			{
 				blocker = Some(std::sync::Arc::clone(&document.setup));
 			}
 		}
 		if let Some(blocker) = blocker {
-			blocker.wait($crate::loc!()).await;
+			tokio::time::timeout(core::time::Duration::from_secs(5), blocker.wait($crate::loc!()))
+				.await
+				.unwrap();
 		}
 	};
 }
@@ -143,12 +168,11 @@ impl Display for MinLoc {
 
 impl From<MinLoc> for Location {
 	fn from(value: MinLoc) -> Self {
-		// SAFETY: PathSymbol is always a valid path, so the URI will always parse.
-		// Using expect here instead of unwrap for better panic messages.
+		let uri = Uri::from_file_path(value.path.to_path())
+			// e.g. unix-style test paths, which are not absolute on Windows
+			.unwrap_or_else(|| format!("file://{}", value.path).parse().unwrap());
 		Location {
-			uri: format!("file://{}", value.path)
-				.parse()
-				.expect("PathSymbol should always produce a valid file:// URI"),
+			uri,
 			range: value.range,
 		}
 	}
@@ -538,6 +562,49 @@ impl<T> std::ops::Deref for MaxVec<T> {
 	}
 }
 
+/// How long [`ride_out_contention`] keeps retrying before reporting [`TryResult::Locked`].
+pub const CONTENTION_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(5);
+
+/// Retries `attempt` while the shard is [`TryResult::Locked`], for at most [`CONTENTION_TIMEOUT`].
+///
+/// `try_*` + [`TryResultExt::expect`] is how reentrant `DashMap` deadlocks get surfaced as a panic
+/// instead of a hang. That was exact while every handler ran on a single task, but handlers now run
+/// in parallel ([`Spawn`]), so `Locked` usually just means another request is busy with the same
+/// entry (e.g. populating a big model) and will release it shortly. Only a lock that *stays* held
+/// is still reported, and thus treated, as a deadlock.
+#[track_caller]
+pub fn ride_out_contention<T>(mut attempt: impl FnMut() -> TryResult<T>) -> TryResult<T> {
+	let start = std::time::Instant::now();
+	let mut spins = 0u32;
+	loop {
+		match attempt() {
+			TryResult::Locked if start.elapsed() < CONTENTION_TIMEOUT => {
+				// Guards are never held across an await, so the holder is making progress on
+				// another thread: spin briefly, then back off to not burn the core.
+				if spins < 64 {
+					spins += 1;
+					std::thread::yield_now();
+				} else {
+					std::thread::sleep(core::time::Duration::from_micros(500));
+				}
+			}
+			result => {
+				if spins > 0 {
+					let caller = core::panic::Location::caller();
+					debug!(
+						"[{}:{}] lock contended for {:?} ({})",
+						caller.file(),
+						caller.line(),
+						start.elapsed(),
+						if matches!(result, TryResult::Locked) { "gave up" } else { "resolved" },
+					);
+				}
+				return result;
+			}
+		}
+	}
+}
+
 pub trait TryResultExt {
 	type Result: Sized;
 	/// Panics if this is [`TryResult::Locked`].
@@ -587,34 +654,44 @@ impl Semaphore {
 pub struct Blocker<'a>(&'a Semaphore);
 
 impl Semaphore {
+	/// Waits until this semaphore is free, then atomically acquires it.
 	#[must_use]
-	#[track_caller]
-	pub fn block(&self, context: &'static str) -> Blocker<'_> {
-		if self
-			.should_wait
-			.compare_exchange(false, true, Ordering::Acquire, Ordering::Acquire)
-			.is_err()
-		{
-			panic!(
-				"[{context}] thread={:?} attempted to lock {:p} which is already locked, it should call wait() first",
-				std::thread::current().id(),
-				self
-			);
+	pub async fn acquire(&self, context: &'static str) -> Blocker<'_> {
+		loop {
+			// Register for notifications BEFORE the (possibly failing) acquire, so a
+			// release happening between the failed CAS and the await is not lost.
+			let notified = self.notifier.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+
+			if self
+				.should_wait
+				.compare_exchange(false, true, Ordering::Acquire, Ordering::Acquire)
+				.is_ok()
+			{
+				warn!(
+					"{context} thread={:?} acquired lock on {:p}",
+					std::thread::current().id(),
+					self
+				);
+				return Blocker(self);
+			}
+
+			if tokio::time::timeout(Self::WAIT_LIMIT, notified.as_mut()).await.is_err() {
+				warn!(
+					"[{context}] WAIT_LIMIT elapsed while acquiring (thread={:?}, lock={self:p})",
+					std::thread::current().id()
+				);
+			}
 		}
-		info!(
-			"[{context}] thread={:?} acquired lock on {:p}",
-			std::thread::current().id(),
-			self
-		);
-		Blocker(self)
 	}
 
 	/// ### Safety
 	/// Should only be used by the initialization flow ONCE.
 	#[must_use]
 	pub unsafe fn block_unchecked(&self, context: &'static str) -> Blocker<'_> {
-		info!(
-			"[{context}] thread={:?} force-acquired lock on {:p}",
+		warn!(
+			"{context} thread={:?} force-acquired lock on {:p}",
 			std::thread::current().id(),
 			self
 		);
@@ -625,12 +702,23 @@ impl Semaphore {
 
 	/// Waits for a maximum of [`WAIT_LIMIT`][Self::WAIT_LIMIT] for a notification.
 	pub async fn wait(&self, context: &'static str) {
-		while self.should_wait.load(Ordering::Relaxed) {
-			tokio::select! {
-				_ = self.notifier.notified() => return,
-				_ = tokio::time::sleep(Self::WAIT_LIMIT) => {
-					warn!("[{context}] WAIT_LIMIT elapsed (thread={:?}, lock={self:p})", std::thread::current().id());
-				}
+		while self.should_wait.load(Ordering::Acquire) {
+			// Register interest before re-checking, so a release between the check and
+			// the await is not lost. `notify_waiters` wakes every waiter at once, so a
+			// wakeup does not imply the semaphore is free — loop and re-check rather
+			// than returning eagerly (a spurious return would let a waiter proceed
+			// while a blocker is still held).
+			let notified = self.notifier.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			if !self.should_wait.load(Ordering::Acquire) {
+				return;
+			}
+			if tokio::time::timeout(Self::WAIT_LIMIT, notified.as_mut()).await.is_err() {
+				warn!(
+					"[{context}] WAIT_LIMIT elapsed (thread={:?}, lock={self:p})",
+					std::thread::current().id()
+				);
 			}
 		}
 	}
@@ -644,7 +732,7 @@ impl Semaphore {
 impl Drop for Blocker<'_> {
 	#[track_caller]
 	fn drop(&mut self) {
-		info!(
+		warn!(
 			"thread={:?} releasing lock on {:p}",
 			std::thread::current().id(),
 			self.0
@@ -742,20 +830,6 @@ pub fn to_display_path(path: impl AsRef<Path>) -> String {
 	path.as_ref().to_string_lossy().into_owned()
 }
 
-pub struct Defer<T>(pub Option<T>)
-where
-	T: FnOnce();
-
-impl<T> Drop for Defer<T>
-where
-	T: FnOnce(),
-{
-	fn drop(&mut self) {
-		let func = self.0.take().unwrap();
-		func()
-	}
-}
-
 /// On Windows, rewrites the wide path prefix `\\?\C:` to `C:`  
 /// Source: https://stackoverflow.com/a/70970317
 #[inline]
@@ -819,6 +893,72 @@ pub fn js_parser() -> tree_sitter::Parser {
 		.set_language(&tree_sitter_javascript::LANGUAGE.into())
 		.expect("bug: failed to init javascript parser");
 	parser
+}
+
+pub trait NodeExt
+where
+	Self: Sized,
+{
+	fn python_nth_named_child<const NTH: usize>(self) -> Option<Self>;
+	fn python_next_named_sibling(self) -> Option<Self>;
+	fn python_nth_named_child_matching<const NTH: usize>(self, kind: &str) -> Option<Self>;
+	fn as_keyword_argument(&self) -> Option<(Self, Self)>;
+}
+
+impl NodeExt for Node<'_> {
+	#[allow(clippy::disallowed_methods)]
+	#[inline]
+	fn python_nth_named_child<const NTH: usize>(mut self) -> Option<Self> {
+		let mut idx = 0;
+		self = self.named_child(0)?;
+		loop {
+			if likely(!self.is_extra()) {
+				if idx == NTH {
+					return Some(self);
+				}
+				idx += 1;
+			}
+			self = self.next_named_sibling()?;
+		}
+	}
+
+	#[allow(clippy::disallowed_methods)]
+	#[inline]
+	fn python_next_named_sibling(mut self) -> Option<Self> {
+		loop {
+			self = self.next_named_sibling()?;
+			if likely(self.kind() != "comment") {
+				return Some(self);
+			}
+		}
+	}
+
+	#[allow(clippy::disallowed_methods)]
+	#[inline]
+	fn python_nth_named_child_matching<const NTH: usize>(mut self, kind: &str) -> Option<Self> {
+		let mut idx = 0;
+		self = self.named_child(0)?;
+		loop {
+			if idx == NTH && likely(self.kind() == kind) {
+				return Some(self);
+			}
+			if likely(!self.is_extra()) {
+				idx += 1;
+			}
+			self = self.next_named_sibling()?;
+		}
+	}
+
+	fn as_keyword_argument(&self) -> Option<(Self, Self)> {
+		if self.kind() == "keyword_argument"
+			&& let Some(lhs) = self.python_nth_named_child::<0>()
+			&& let Some(rhs) = lhs.python_next_named_sibling()
+		{
+			return Some((lhs, rhs));
+		}
+
+		None
+	}
 }
 
 #[cfg(test)]
