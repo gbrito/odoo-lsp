@@ -9,8 +9,8 @@
 use roxmltree::{Document, Node};
 
 use super::{
-	attribute_name_range, node_tag_range, validate_act_window, validate_delete, validate_function, validate_menuitem,
-	validate_record, validate_report, ValidationContext,
+	ValidationContext, attribute_name_range, node_tag_range, validate_act_window, validate_delete, validate_function,
+	validate_menuitem, validate_record, validate_report,
 };
 use crate::xml::diagnostic_codes::XmlDiagnosticCode;
 
@@ -47,28 +47,27 @@ pub fn validate_data_file(ctx: &mut ValidationContext<'_>, doc: &Document) {
 fn validate_data_container(ctx: &mut ValidationContext<'_>, container: &Node) {
 	// Validate all attributes are known
 	for attr in container.attributes() {
-		if !VALID_ROOT_ATTRS.contains(&attr.name()) {
-			if let Some(range) = attribute_name_range(container, attr.name()) {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::InvalidRootAttribute,
-					range,
-					&format!(
-						"Invalid attribute '{}' on '{}' element",
-						attr.name(),
-						container.tag_name().name()
-					),
-				);
-			}
+		if !VALID_ROOT_ATTRS.contains(&attr.name())
+			&& let Some(range) = attribute_name_range(container, attr.name())
+		{
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::InvalidRootAttribute,
+				range,
+				&format!(
+					"Invalid attribute '{}' on '{}' element",
+					attr.name(),
+					container.tag_name().name()
+				),
+			);
 		}
 	}
 
 	// Validate noupdate attribute if present
-	if let Some(noupdate) = container.attribute("noupdate") {
-		if !VALID_NOUPDATE_VALUES.contains(&noupdate) {
-			if let Some(range) = super::attribute_value_range(container, "noupdate") {
-				ctx.add_diagnostic(XmlDiagnosticCode::InvalidNoupdate, range);
-			}
-		}
+	if let Some(noupdate) = container.attribute("noupdate")
+		&& !VALID_NOUPDATE_VALUES.contains(&noupdate)
+		&& let Some(range) = super::attribute_value_range(container, "noupdate")
+	{
+		ctx.add_diagnostic(XmlDiagnosticCode::InvalidNoupdate, range);
 	}
 
 	// Validate child elements
@@ -126,12 +125,12 @@ fn validate_template(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Check inherit_id reference if present
-	if let Some(inherit_id) = node.attribute("inherit_id") {
-		if !inherit_id.is_empty() && !ctx.record_exists(inherit_id) {
-			if let Some(range) = super::attribute_value_range(node, "inherit_id") {
-				ctx.add_diagnostic(XmlDiagnosticCode::TemplateInheritIdNotFound, range);
-			}
-		}
+	if let Some(inherit_id) = node.attribute("inherit_id")
+		&& !inherit_id.is_empty()
+		&& !ctx.record_exists(inherit_id)
+		&& let Some(range) = super::attribute_value_range(node, "inherit_id")
+	{
+		ctx.add_diagnostic(XmlDiagnosticCode::TemplateInheritIdNotFound, range);
 	}
 
 	// We don't validate template content (QWeb expressions, etc.)

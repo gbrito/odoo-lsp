@@ -23,7 +23,9 @@ use crate::{
 	model::{Method, ModelName, PropertyInfo},
 	prelude::PathSymbol,
 	test_utils,
-	utils::{ByteOffset, ByteRange, PreTravel, RangeExt, TryResultExt, python_next_named_sibling, python_parser, rope_conv},
+	utils::{
+		ByteOffset, ByteRange, PreTravel, RangeExt, TryResultExt, python_next_named_sibling, python_parser, rope_conv,
+	},
 };
 use ts_macros::query;
 
@@ -590,7 +592,7 @@ impl Index {
 		match node.kind() {
 			"assignment" | "named_expression" => {
 				// (_ left right)
-				let lhs = node.named_child(0).unwrap();
+				let lhs = node.python_nth_named_child::<0>().unwrap();
 				if lhs.kind() == "identifier"
 					&& let rhs = python_next_named_sibling(lhs).expect(format_loc!("rhs"))
 					&& let Some(id) = self.type_of(rhs, scope, contents)
@@ -617,7 +619,7 @@ impl Index {
 			"for_statement" => {
 				// (for_statement left right body)
 				scope.enter(true);
-				let lhs = node.named_child(0).unwrap();
+				let lhs = node.python_nth_named_child::<0>().unwrap();
 
 				if let Some(rhs) = python_next_named_sibling(lhs)
 					&& let Some(type_) = self.type_of(rhs, scope, contents)
@@ -648,7 +650,7 @@ impl Index {
 				if node.byte_range().contains(&offset) =>
 			{
 				// (_ body: _ (for_in_clause left: _ right: _))
-				let for_in = node.named_child(1).unwrap();
+				let for_in = node.python_nth_named_child::<1>().unwrap();
 				if let Some(lhs) = for_in.child_by_field_name("left")
 					&& let Some(rhs) = for_in.child_by_field_name("right")
 					&& let Some(tid) = self.type_of(rhs, scope, contents)
@@ -760,12 +762,15 @@ impl Index {
 					&& let Some(target) = python_next_named_sibling(value)
 					&& target.kind() == "as_pattern_target"
 					&& let Some(alias) = dig!(target, identifier)
-					&& let Some(callee) = value.named_child(0)
+					&& let Some(callee) = value.python_nth_named_child::<0>()
 				{
 					// TODO: Remove this hardcoded case
 					if callee.kind() == "identifier"
 						&& "Form" == &contents[callee.byte_range()]
-						&& let Some(first_arg) = value.named_child(1).expect("call node must have argument_list").named_child(0)
+						&& let Some(first_arg) = value
+							.python_nth_named_child::<1>()
+							.expect("call node must have argument_list")
+							.python_nth_named_child::<0>()
 						&& let Some(type_) = self.type_of(first_arg, scope, contents)
 					{
 						let alias = &contents[alias.byte_range()];
@@ -802,7 +807,7 @@ impl Index {
 				{
 					let alias_name = &contents[alias.byte_range()];
 					// Get the exception type(s)
-					if let Some(exc_type) = as_pattern.named_child(0) {
+					if let Some(exc_type) = as_pattern.python_nth_named_child::<0>() {
 						let type_ = match exc_type.kind() {
 							"identifier" => {
 								// Single exception type: `except ValueError as e:`
@@ -821,10 +826,10 @@ impl Index {
 										_T!(Type::PyBuiltin(exc_name.into()))
 									})
 									.collect();
-							match type_cache().union(type_ids) {
-								Some(tid) => type_cache().resolve(tid).clone(),
-								None => Type::PyBuiltin("Exception".into()),
-							}
+								match type_cache().union(type_ids) {
+									Some(tid) => type_cache().resolve(tid).clone(),
+									None => Type::PyBuiltin("Exception".into()),
+								}
 							}
 							_ => Type::PyBuiltin("Exception".into()),
 						};
@@ -919,7 +924,7 @@ impl Index {
 			"identifier" => {
 				if let Some(parent) = node.parent()
 					&& parent.kind() == "attribute"
-					&& parent.named_child(0).unwrap() != node
+					&& parent.python_nth_named_child::<0>().unwrap() != node
 				{
 					return self.type_of_attribute_node(parent, scope, contents);
 				}
@@ -937,7 +942,7 @@ impl Index {
 				None
 			}
 			"assignment" => {
-				let rhs = node.named_child(1)?;
+				let rhs = node.python_nth_named_child::<1>()?;
 				self.type_of(rhs, scope, contents)
 			}
 			"call" => self.type_of_call_node(node, scope, contents),
@@ -973,10 +978,10 @@ impl Index {
 				//                  named_child(1) = condition (b)
 				//                  named_child(2) = alternative (c)
 				let then_ty = node
-					.named_child(0)
+					.python_nth_named_child::<0>()
 					.and_then(|child| self.type_of(child, scope, contents));
 				let else_ty = node
-					.named_child(2)
+					.python_nth_named_child::<2>()
 					.and_then(|child| self.type_of(child, scope, contents));
 
 				match (then_ty, else_ty) {
@@ -990,10 +995,10 @@ impl Index {
 				let comprehension_scope = self.comprehension_scope(node, scope, contents);
 				let pair_scope = comprehension_scope.as_ref().unwrap_or(scope);
 				let lhs = pair
-					.named_child(0)
+					.python_nth_named_child::<0>()
 					.and_then(|lhs| self.type_of(lhs, pair_scope, contents));
 				let rhs = pair
-					.named_child(1)
+					.python_nth_named_child::<1>()
 					.and_then(|lhs| self.type_of(lhs, pair_scope, contents));
 				if lhs.is_some() || rhs.is_some() {
 					let value_id = _T!(Type::Value);
@@ -1078,10 +1083,7 @@ impl Index {
 			}
 			Type::Union(types) => {
 				// Union of iterable element types from each union member
-				let element_types: Vec<TypeId> = types
-					.iter()
-					.filter_map(|tid| self.type_of_iterable(*tid))
-					.collect();
+				let element_types: Vec<TypeId> = types.iter().filter_map(|tid| self.type_of_iterable(*tid)).collect();
 				type_cache().union(element_types)
 			}
 			_ => None,
@@ -1104,11 +1106,11 @@ impl Index {
 		}
 	}
 	fn type_of_call_node(&self, call: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
-		let func = call.named_child(0)?;
+		let func = call.python_nth_named_child::<0>()?;
 		if func.kind() == "identifier" {
 			match &contents[func.byte_range()] {
 				"zip" => {
-					let args = call.named_child(1)?;
+					let args = call.python_nth_named_child::<1>()?;
 					let mut cursor = args.walk();
 					let value_id = _T!(Type::Value);
 					let children = args.named_children(&mut cursor).map(|child| {
@@ -1119,7 +1121,7 @@ impl Index {
 					return Some(_T!(Type::Iterable(Some(tuple))));
 				}
 				"enumerate" => {
-					let arg = call.named_child(1)?.named_child(0);
+					let arg = call.python_nth_named_child::<1>()?.python_nth_named_child::<0>();
 					let arg = arg
 						.and_then(|arg| self.type_of(arg, scope, contents))
 						.unwrap_or_else(|| _T!(Type::Value));
@@ -1128,7 +1130,7 @@ impl Index {
 					return Some(_T!(Type::Iterable(Some(tuple))));
 				}
 				"tuple" => {
-					let args = call.named_child(1)?;
+					let args = call.python_nth_named_child::<1>()?;
 					if args.kind() == "argument_list" {
 						let mut cursor = args.walk();
 						let value_id = _T!(Type::Value);
@@ -1139,7 +1141,7 @@ impl Index {
 					}
 				}
 				"defaultdict" => {
-					let arg = call.named_child(1)?.named_child(0)?;
+					let arg = call.python_nth_named_child::<1>()?.python_nth_named_child::<0>()?;
 					if matches!(&contents[arg.byte_range()], "list" | "dict" | "float" | "int") {
 						// TODO: consider more general functions and type ctors
 						return Some(_T!(Type::Dict(
@@ -1168,14 +1170,13 @@ impl Index {
 					let func_sym: Symbol<Function> = _I(func_name).into();
 
 					// First, try to find in the current file
-					if let Some(current_path) = scope.current_path {
-						if let Some(funcs) = self.functions.get(&current_path) {
-							if funcs.contains_key(&func_sym) {
-								// Found function in current file - evaluate its return type
-								if let Some(rtype) = self.eval_function_rtype(func_sym, current_path) {
-									return Some(rtype);
-								}
-							}
+					if let Some(current_path) = scope.current_path
+						&& let Some(funcs) = self.functions.get(&current_path)
+						&& funcs.contains_key(&func_sym)
+					{
+						// Found function in current file - evaluate its return type
+						if let Some(rtype) = self.eval_function_rtype(func_sym, current_path) {
+							return Some(rtype);
 						}
 					}
 
@@ -1184,19 +1185,19 @@ impl Index {
 						// Resolve the import to a file path
 						if let Some(file_path) = self.resolve_py_module(&import_info.module_path) {
 							let import_func_sym: Symbol<Function> = _I(&import_info.imported_name).into();
-							if let Some((path_sym, _)) = self.functions.find_in_file(&file_path, &import_func_sym) {
-								if let Some(rtype) = self.eval_function_rtype(import_func_sym, path_sym) {
-									return Some(rtype);
-								}
+							if let Some((path_sym, _)) = self.functions.find_in_file(&file_path, &import_func_sym)
+								&& let Some(rtype) = self.eval_function_rtype(import_func_sym, path_sym)
+							{
+								return Some(rtype);
 							}
 						}
 					}
 
 					// Fall back to global search
-					if let Some((path, _)) = self.functions.find_by_name(&func_sym) {
-						if let Some(rtype) = self.eval_function_rtype(func_sym, path) {
-							return Some(rtype);
-						}
+					if let Some((path, _)) = self.functions.find_by_name(&func_sym)
+						&& let Some(rtype) = self.eval_function_rtype(func_sym, path)
+					{
+						return Some(rtype);
 					}
 
 					return None;
@@ -1220,7 +1221,7 @@ impl Index {
 			Type::Super => Some(_T!(scope.get(scope.super_.as_deref()?).cloned()?)),
 			Type::Method(model, mapped) if mapped.as_str() == "mapped" => {
 				// (call (_) @func (argument_list . [(string) (lambda)] @mapped))
-				let mapped = call.named_child(1)?.named_child(0)?;
+				let mapped = call.python_nth_named_child::<1>()?.python_nth_named_child::<0>()?;
 				match mapped.kind() {
 					"string" => {
 						let mut model: Spur = (*model).into();
@@ -1234,7 +1235,7 @@ impl Index {
 						// (lambda (lambda_parameters)? body: (_))
 						let mut scope = Scope::new(Some(scope.clone()));
 						if let Some(params) = mapped.child_by_field_name(b"parameters") {
-							let first_arg = params.named_child(0)?;
+							let first_arg = params.python_nth_named_child::<0>()?;
 							if first_arg.kind() == "identifier" {
 								let first_arg = &contents[first_arg.byte_range()];
 								scope.insert(first_arg.to_string(), Type::Model(_R(model).into()));
@@ -1252,7 +1253,7 @@ impl Index {
 			}
 			Type::Method(model, grouped) if grouped.as_str() == "grouped" => {
 				// (call (_) @func (argument_list . [(string) (lambda)] @mapped))
-				let grouped = call.named_child(1)?.named_child(0)?;
+				let grouped = call.python_nth_named_child::<1>()?.python_nth_named_child::<0>()?;
 				match grouped.kind() {
 					"string" => {
 						let mut model: Spur = (*model).into();
@@ -1265,7 +1266,7 @@ impl Index {
 					"lambda" => {
 						let mut scope = Scope::new(Some(scope.clone()));
 						if let Some(params) = grouped.child_by_field_name(b"parameters") {
-							let first_arg = params.named_child(0)?;
+							let first_arg = params.python_nth_named_child::<0>()?;
 							if first_arg.kind() == "identifier" {
 								let first_arg = &contents[first_arg.byte_range()];
 								scope.insert(first_arg.to_string(), Type::Model(_R(model).into()));
@@ -1282,7 +1283,7 @@ impl Index {
 			Type::Method(model, read_group) if read_group.as_str() == "_read_group" => {
 				let mut groupby = vec![];
 				let mut aggs = vec![];
-				let args = call.named_child(1)?;
+				let args = call.python_nth_named_child::<1>()?;
 
 				fn gather_attributes<'out>(contents: &'out str, arg: Node, out: &mut Vec<&'out str>) {
 					let mut cursor = arg.walk();
@@ -1388,10 +1389,10 @@ impl Index {
 				};
 				match method.as_str() {
 					"get" => {
-						let args = call.named_child(1)?;
+						let args = call.python_nth_named_child::<1>()?;
 						let arg_as_string = dig!(args, string.string_content[1]);
 						let argtype = args
-							.named_child(0)
+							.python_nth_named_child::<0>()
 							.and_then(|node| self.type_of(node, scope, contents))
 							.unwrap_or_else(|| _T!(Type::Value));
 						items.splay().iter().find_map(|(key, val)| match key {
@@ -1474,10 +1475,10 @@ impl Index {
 	}
 	#[instrument(level = "debug", skip_all, ret)]
 	fn type_of_attribute_node(&self, attribute: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
-		let lhs = attribute.named_child(0)?;
+		let lhs = attribute.python_nth_named_child::<0>()?;
 		let lhsid = self.type_of(lhs, scope, contents)?;
 		let lhs = _TR!(lhsid);
-		let rhs = attribute.named_child(1)?;
+		let rhs = attribute.python_nth_named_child::<1>()?;
 		let attrname = &contents[rhs.byte_range()];
 		match &contents[rhs.byte_range()] {
 			"env" if matches!(lhs, Type::Model(..) | Type::HttpRequest) => Some(Type::Env),
@@ -1487,10 +1488,9 @@ impl Index {
 			"user" if matches!(lhs, Type::Env) => Some(Type::Model("res.users".into())),
 			"company" | "companies" if matches!(lhs, Type::Env) => Some(Type::Model("res.company".into())),
 			"uid" if matches!(lhs, Type::Env) => Some(Type::PyBuiltin("int".into())),
-			"lang" if matches!(lhs, Type::Env) => Some(Type::Union(vec![
-				_T!(Type::PyBuiltin("str".into())),
-				_T!(Type::None),
-			])),
+			"lang" if matches!(lhs, Type::Env) => {
+				Some(Type::Union(vec![_T!(Type::PyBuiltin("str".into())), _T!(Type::None)]))
+			}
 			"su" if matches!(lhs, Type::Env) => Some(Type::PyBuiltin("bool".into())),
 			"cr" if matches!(lhs, Type::Env) => Some(Type::PyBuiltin("Cursor".into())),
 			"context" if matches!(lhs, Type::Env) => Some(Type::PyBuiltin("dict".into())),
@@ -1570,7 +1570,7 @@ impl Index {
 				// Return the first model found in the union
 				// This is useful for completions - we show fields from any possible model
 				for tid in types {
-					if let Some(model) = self.try_resolve_model(&type_cache().resolve(*tid), scope) {
+					if let Some(model) = self.try_resolve_model(type_cache().resolve(*tid), scope) {
 						return Some(model);
 					}
 				}
@@ -1594,7 +1594,7 @@ impl Index {
 		use crate::call_graph::{CallType, CallableId};
 		use crate::utils::MinLoc;
 
-		let Some(func) = call.named_child(0) else {
+		let Some(func) = call.python_nth_named_child::<0>() else {
 			return;
 		};
 
@@ -1613,12 +1613,8 @@ impl Index {
 
 				// Try to resolve as function call
 				if let Some(callee) = self.resolve_function_callee(func_name, scope, file_path) {
-					self.call_graph.add_call(
-						Some(caller.clone()),
-						callee,
-						call_location,
-						CallType::Direct,
-					);
+					self.call_graph
+						.add_call(Some(caller.clone()), callee, call_location, CallType::Direct);
 				}
 			}
 			"attribute" => {
@@ -1634,31 +1630,23 @@ impl Index {
 				// Check for super().method() pattern
 				let is_super_call = obj_node.kind() == "call"
 					&& obj_node
-						.named_child(0)
+						.python_nth_named_child::<0>()
 						.is_some_and(|id| id.kind() == "identifier" && &contents[id.byte_range()] == "super");
 
 				if is_super_call {
 					// Super call - resolve via scope.super_ and ancestors
 					if let Some(callee) = self.resolve_super_callee(method_name, scope) {
-						self.call_graph.add_call(
-							Some(caller.clone()),
-							callee,
-							call_location,
-							CallType::Super,
-						);
+						self.call_graph
+							.add_call(Some(caller.clone()), callee, call_location, CallType::Super);
 					}
 				} else {
 					// Regular method call - resolve object type
 					if let Some(tid) = self.type_of(obj_node, scope, contents) {
 						let type_ = type_cache().resolve(tid);
-						if let Some(model) = self.try_resolve_model(&type_, scope) {
+						if let Some(model) = self.try_resolve_model(type_, scope) {
 							let callee = CallableId::method(_R(model), method_name);
-							self.call_graph.add_call(
-								Some(caller.clone()),
-								callee,
-								call_location,
-								CallType::Direct,
-							);
+							self.call_graph
+								.add_call(Some(caller.clone()), callee, call_location, CallType::Direct);
 						}
 					}
 				}
@@ -1680,22 +1668,19 @@ impl Index {
 		let func_sym: Symbol<Function> = _I(name).into();
 
 		// 1. Check current file
-		if let Some(funcs) = self.functions.get(&current_path) {
-			if funcs.contains_key(&func_sym) {
-				return Some(CallableId::function(current_path.as_string(), name));
-			}
+		if let Some(funcs) = self.functions.get(&current_path)
+			&& funcs.contains_key(&func_sym)
+		{
+			return Some(CallableId::function(current_path.as_string(), name));
 		}
 
 		// 2. Check imports
-		if let Some(import_info) = scope.get_import(name) {
-			if let Some(file_path) = self.resolve_py_module(&import_info.module_path) {
-				let import_sym: Symbol<Function> = _I(&import_info.imported_name).into();
-				if let Some((path_sym, _)) = self.functions.find_in_file(&file_path, &import_sym) {
-					return Some(CallableId::function(
-						path_sym.as_string(),
-						&import_info.imported_name,
-					));
-				}
+		if let Some(import_info) = scope.get_import(name)
+			&& let Some(file_path) = self.resolve_py_module(&import_info.module_path)
+		{
+			let import_sym: Symbol<Function> = _I(&import_info.imported_name).into();
+			if let Some((path_sym, _)) = self.functions.find_in_file(&file_path, &import_sym) {
+				return Some(CallableId::function(path_sym.as_string(), &import_info.imported_name));
 			}
 		}
 
@@ -1764,10 +1749,7 @@ impl Index {
 					let mut current = node;
 					let mut at_module_level = true;
 					while let Some(parent) = current.parent() {
-						if matches!(
-							parent.kind(),
-							"function_definition" | "class_definition"
-						) {
+						if matches!(parent.kind(), "function_definition" | "class_definition") {
 							at_module_level = false;
 							break;
 						}
@@ -1795,7 +1777,7 @@ impl Index {
 		use crate::call_graph::{CallType, CallableId};
 		use crate::utils::MinLoc;
 
-		let Some(func) = call.named_child(0) else {
+		let Some(func) = call.python_nth_named_child::<0>() else {
 			return;
 		};
 
@@ -1812,12 +1794,8 @@ impl Index {
 				}
 
 				if let Some(callee) = self.resolve_function_callee(func_name, scope, file_path) {
-					self.call_graph.add_call(
-						caller.cloned(),
-						callee,
-						call_location,
-						CallType::Direct,
-					);
+					self.call_graph
+						.add_call(caller.cloned(), callee, call_location, CallType::Direct);
 				}
 			}
 			"attribute" => {
@@ -1833,14 +1811,10 @@ impl Index {
 				// Try to resolve the object type
 				if let Some(tid) = self.type_of(obj_node, scope, contents) {
 					let type_ = type_cache().resolve(tid);
-					if let Some(model) = self.try_resolve_model(&type_, scope) {
+					if let Some(model) = self.try_resolve_model(type_, scope) {
 						let callee = CallableId::method(_R(model), method_name);
-						self.call_graph.add_call(
-							caller.cloned(),
-							callee,
-							call_location,
-							CallType::Direct,
-						);
+						self.call_graph
+							.add_call(caller.cloned(), callee, call_location, CallType::Direct);
 					}
 				}
 			}
@@ -2078,19 +2052,22 @@ impl Index {
 		let mut return_types: Vec<TypeId> = Vec::new();
 
 		let _ = Self::walk_scope(fn_scope, Some(scope), |scope, node| {
-			let entered = self.build_scope(scope, node, offset, &contents).map_break(|_| None::<()>)?;
+			let entered = self
+				.build_scope(scope, node, offset, &contents)
+				.map_break(|_| None::<()>)?;
 
-			if declared.is_none() && node.kind() == "return_statement" && is_return_in_function(node, fn_scope) {
-				if let Some(child) = node.python_nth_named_child::<0>()
-					&& let Some(type_) = self.type_of(child, scope, &contents)
-				{
-					let type_ = type_cache().resolve(type_);
-					let resolved = match self.try_resolve_model(type_, scope) {
-						Some(model) => _T!(Type::Model(ImStr::from(_R(model)))),
-						None => _T!(type_.clone()),
-					};
-					return_types.push(resolved);
-				}
+			if declared.is_none()
+				&& node.kind() == "return_statement"
+				&& is_return_in_function(node, fn_scope)
+				&& let Some(child) = node.python_nth_named_child::<0>()
+				&& let Some(type_) = self.type_of(child, scope, &contents)
+			{
+				let type_ = type_cache().resolve(type_);
+				let resolved = match self.try_resolve_model(type_, scope) {
+					Some(model) => _T!(Type::Model(ImStr::from(_R(model)))),
+					None => _T!(type_.clone()),
+				};
+				return_types.push(resolved);
 			}
 
 			// Collect calls for call hierarchy
@@ -2128,13 +2105,7 @@ impl Index {
 	}
 	/// Evaluates the return type of a module-level function.
 	#[instrument(level = "trace", ret, skip(self), fields(func = _R(func), path = %path))]
-	pub fn eval_function_rtype(
-		&self,
-		func: Symbol<crate::model::Function>,
-		path: PathSymbol,
-	) -> Option<TypeId> {
-		
-
+	pub fn eval_function_rtype(&self, func: Symbol<crate::model::Function>, path: PathSymbol) -> Option<TypeId> {
 		let funcs = self.functions.get(&path)?;
 		let func_obj = funcs.get(&func)?;
 
@@ -2181,10 +2152,7 @@ impl Index {
 			contents = file_contents;
 			let rope = Rope::from_str(&contents);
 			let mut parser = python_parser();
-			let Some(parsed_ast) = parser.parse(contents.as_bytes(), None) else {
-				return None;
-			};
-			ast = parsed_ast;
+			ast = parser.parse(contents.as_bytes(), None)?;
 			self.ast_cache.insert(
 				file_path,
 				Arc::new(crate::index::AstCacheItem {
@@ -2198,9 +2166,9 @@ impl Index {
 		// Use end_offset - 1 to ensure we're inside the function body, not at the very end
 		let end_offset: ByteOffset = rope_conv(location.range.end, Rope::from_str(&contents).slice(..));
 		let search_offset = end_offset.0.saturating_sub(1);
-		let Some(fn_scope_start) = ast.root_node().descendant_for_byte_range(search_offset, search_offset) else {
-			return None;
-		};
+		let fn_scope_start = ast
+			.root_node()
+			.descendant_for_byte_range(search_offset, search_offset)?;
 
 		// Walk up to find the function_definition
 		let fn_scope = {
@@ -2247,17 +2215,17 @@ impl Index {
 				if param.kind() == "identifier" {
 					let name = &contents[param.byte_range()];
 					scope.insert(name.to_string(), Type::Value);
-				} else if param.kind() == "default_parameter" {
-					if let Some(name_node) = param.named_child(0) {
-						let name = &contents[name_node.byte_range()];
-						// Try to infer type from default value
-						if let Some(value_node) = param.named_child(1)
-							&& let Some(type_) = self.type_of(value_node, &scope, &contents)
-						{
-							scope.insert(name.to_string(), type_cache().resolve(type_).clone());
-						} else {
-							scope.insert(name.to_string(), Type::Value);
-						}
+				} else if param.kind() == "default_parameter"
+					&& let Some(name_node) = param.python_nth_named_child::<0>()
+				{
+					let name = &contents[name_node.byte_range()];
+					// Try to infer type from default value
+					if let Some(value_node) = param.python_nth_named_child::<1>()
+						&& let Some(type_) = self.type_of(value_node, &scope, &contents)
+					{
+						scope.insert(name.to_string(), type_cache().resolve(type_).clone());
+					} else {
+						scope.insert(name.to_string(), Type::Value);
 					}
 				}
 			}
@@ -2273,19 +2241,21 @@ impl Index {
 		let mut return_types: Vec<TypeId> = Vec::new();
 
 		let _ = Self::walk_scope(fn_scope, Some(scope), |scope, node| {
-			let entered = self.build_scope(scope, node, offset, &contents).map_break(|_| None::<()>)?;
+			let entered = self
+				.build_scope(scope, node, offset, &contents)
+				.map_break(|_| None::<()>)?;
 
-			if node.kind() == "return_statement" && is_return_in_function(node, fn_scope) {
-				if let Some(child) = node.named_child(0)
-					&& let Some(type_) = self.type_of(child, scope, &contents)
-				{
-					let type_ = type_cache().resolve(type_);
-					let resolved = match self.try_resolve_model(type_, scope) {
-						Some(model) => _T!(Type::Model(ImStr::from(_R(model)))),
-						None => _T!(type_.clone()),
-					};
-					return_types.push(resolved);
-				}
+			if node.kind() == "return_statement"
+				&& is_return_in_function(node, fn_scope)
+				&& let Some(child) = node.python_nth_named_child::<0>()
+				&& let Some(type_) = self.type_of(child, scope, &contents)
+			{
+				let type_ = type_cache().resolve(type_);
+				let resolved = match self.try_resolve_model(type_, scope) {
+					Some(model) => _T!(Type::Model(ImStr::from(_R(model)))),
+					None => _T!(type_.clone()),
+				};
+				return_types.push(resolved);
 			}
 
 			// Collect calls for call hierarchy
@@ -2298,14 +2268,13 @@ impl Index {
 
 		// Cache and return the result
 		let result = type_cache().union(return_types);
-		if let Some(tid) = result {
-			if let dashmap::try_result::TryResult::Present(mut funcs) = self.functions.try_get_mut(&path) {
-				if let Some(func_arc) = funcs.get_mut(&func) {
-					let func_obj = Arc::make_mut(func_arc);
-					func_obj.eval_cache.insert(empty_key, tid);
-					func_obj.pending_eval.store(false, Ordering::Release);
-				}
-			}
+		if let Some(tid) = result
+			&& let dashmap::try_result::TryResult::Present(mut funcs) = self.functions.try_get_mut(&path)
+			&& let Some(func_arc) = funcs.get_mut(&func)
+		{
+			let func_obj = Arc::make_mut(func_arc);
+			func_obj.eval_cache.insert(empty_key, tid);
+			func_obj.pending_eval.store(false, Ordering::Release);
 		}
 
 		result

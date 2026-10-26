@@ -19,6 +19,13 @@ pub struct TemplateIndex {
 pub type TemplatePrefixTrie = qp_trie::Trie<&'static [u8], TemplateName>;
 
 impl TemplateIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+		if let Ok(mut by_prefix) = self.by_prefix.write() {
+			*by_prefix = Default::default();
+		}
+	}
 	pub fn append(&self, entries: Vec<NewTemplate>) {
 		let mut prefix = self
 			.by_prefix

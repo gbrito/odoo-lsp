@@ -151,10 +151,9 @@ class Foo(models.AbstractModel):
 		// api.constrains('mapped', 'meh')
 		&[(None, "api"), (None, "constrains"), (None, "'mapped'")],
 		&[(None, "api"), (None, "constrains"), (None, "'meh'")],
-		// scope detection with no .depends
-		// note that it goes later
-		&[(None, "self.sudo()"), (None, "mapped"), (None, "'ha.ha'")],
+		// scope detection with no .depends, one match per method
 		&[(None, "api.constrains('mapped', 'meh')"), (None, "<scope>")],
+		&[(None, "self.sudo()"), (None, "mapped"), (None, "'ha.ha'")],
 		&[
 			(Some(PyCompletions::Prop), "foo"),
 			(None, "fields"),
@@ -568,23 +567,29 @@ except Exception:
 	let clause1 = except_clauses[0];
 	let mut cursor = clause1.walk();
 	let children: Vec<_> = clause1.named_children(&mut cursor).collect();
-	
+
 	assert_eq!(children.len(), 2, "First except clause: as_pattern + block");
 	assert_eq!(children[0].kind(), "as_pattern");
-	
+
 	// Dig into as_pattern
 	let as_pattern = children[0];
 	let mut ap_cursor = as_pattern.walk();
 	let ap_children: Vec<_> = as_pattern.named_children(&mut ap_cursor).collect();
-	
-	assert_eq!(ap_children.len(), 2, "as_pattern should have 2 children: exception_type + alias");
+
+	assert_eq!(
+		ap_children.len(),
+		2,
+		"as_pattern should have 2 children: exception_type + alias"
+	);
 	assert_eq!(ap_children[0].kind(), "identifier"); // ValueError
 	assert_eq!(&contents[ap_children[0].byte_range()], "ValueError");
 	assert_eq!(ap_children[1].kind(), "as_pattern_target");
-	
+
 	// Get the alias identifier from as_pattern_target
 	let alias_target = ap_children[1];
-	let alias = alias_target.named_child(0).expect("as_pattern_target should have identifier");
+	let alias = alias_target
+		.named_child(0)
+		.expect("as_pattern_target should have identifier");
 	assert_eq!(alias.kind(), "identifier");
 	assert_eq!(&contents[alias.byte_range()], "e");
 
@@ -592,19 +597,19 @@ except Exception:
 	let clause2 = except_clauses[1];
 	let mut cursor2 = clause2.walk();
 	let children2: Vec<_> = clause2.named_children(&mut cursor2).collect();
-	
+
 	assert_eq!(children2.len(), 2, "Second except clause: as_pattern + block");
 	assert_eq!(children2[0].kind(), "as_pattern");
-	
+
 	let as_pattern2 = children2[0];
 	let mut ap2_cursor = as_pattern2.walk();
 	let ap2_children: Vec<_> = as_pattern2.named_children(&mut ap2_cursor).collect();
-	
+
 	// For tuple exception types: tuple + as_pattern_target
 	assert_eq!(ap2_children.len(), 2);
 	assert_eq!(ap2_children[0].kind(), "tuple");
 	assert_eq!(ap2_children[1].kind(), "as_pattern_target");
-	
+
 	let alias2 = ap2_children[1].named_child(0).unwrap();
 	assert_eq!(&contents[alias2.byte_range()], "err");
 
@@ -612,7 +617,7 @@ except Exception:
 	let clause3 = except_clauses[2];
 	let mut cursor3 = clause3.walk();
 	let children3: Vec<_> = clause3.named_children(&mut cursor3).collect();
-	
+
 	// No as_pattern, just identifier + block
 	assert_eq!(children3.len(), 2, "Third except clause: identifier + block");
 	assert_eq!(children3[0].kind(), "identifier");

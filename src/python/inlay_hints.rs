@@ -58,7 +58,9 @@ impl Backend {
 		range: Range,
 	) -> anyhow::Result<Option<Vec<InlayHint>>> {
 		let file_path = uri_to_path(uri)?;
-		let file_path_str = file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?;
+		let file_path_str = file_path
+			.to_str()
+			.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?;
 		let Some(ast) = self.ast_map.get(file_path_str) else {
 			warn!("Did not build AST for {}", file_path_str);
 			return Ok(None);
@@ -130,7 +132,7 @@ impl Backend {
 							let type_ = type_cache().resolve(type_id);
 
 							// Skip trivial types
-							if self.should_skip_type_hint(&type_) {
+							if self.should_skip_type_hint(type_) {
 								continue;
 							}
 
@@ -174,22 +176,21 @@ impl Backend {
 							current_path,
 						);
 
-						if let Some((type_id, _)) = type_result {
-							if let Some(element_type) = self.get_iterator_element_type(type_id) {
-								if let Some(display) = self.index.type_display(element_type) {
-									let lsp_range: Range = span_conv(node.range());
-									hints.push(InlayHint {
-										position: lsp_range.end,
-										label: InlayHintLabel::String(format!(": {display}")),
-										kind: Some(InlayHintKind::TYPE),
-										text_edits: None,
-										tooltip: None,
-										padding_left: None,
-										padding_right: None,
-										data: None,
-									});
-								}
-							}
+						if let Some((type_id, _)) = type_result
+							&& let Some(element_type) = self.get_iterator_element_type(type_id)
+							&& let Some(display) = self.index.type_display(element_type)
+						{
+							let lsp_range: Range = span_conv(node.range());
+							hints.push(InlayHint {
+								position: lsp_range.end,
+								label: InlayHintLabel::String(format!(": {display}")),
+								kind: Some(InlayHintKind::TYPE),
+								text_edits: None,
+								tooltip: None,
+								padding_left: None,
+								padding_right: None,
+								data: None,
+							});
 						}
 					}
 					Some(InlayHintTargets::CompTarget) => {
@@ -216,22 +217,21 @@ impl Backend {
 							current_path,
 						);
 
-						if let Some((type_id, _)) = type_result {
-							if let Some(element_type) = self.get_iterator_element_type(type_id) {
-								if let Some(display) = self.index.type_display(element_type) {
-									let lsp_range: Range = span_conv(node.range());
-									hints.push(InlayHint {
-										position: lsp_range.end,
-										label: InlayHintLabel::String(format!(": {display}")),
-										kind: Some(InlayHintKind::TYPE),
-										text_edits: None,
-										tooltip: None,
-										padding_left: None,
-										padding_right: None,
-										data: None,
-									});
-								}
-							}
+						if let Some((type_id, _)) = type_result
+							&& let Some(element_type) = self.get_iterator_element_type(type_id)
+							&& let Some(display) = self.index.type_display(element_type)
+						{
+							let lsp_range: Range = span_conv(node.range());
+							hints.push(InlayHint {
+								position: lsp_range.end,
+								label: InlayHintLabel::String(format!(": {display}")),
+								kind: Some(InlayHintKind::TYPE),
+								text_edits: None,
+								tooltip: None,
+								padding_left: None,
+								padding_right: None,
+								data: None,
+							});
 						}
 					}
 					_ => {}
@@ -239,11 +239,7 @@ impl Backend {
 			}
 		}
 
-		if hints.is_empty() {
-			Ok(None)
-		} else {
-			Ok(Some(hints))
-		}
+		if hints.is_empty() { Ok(None) } else { Ok(Some(hints)) }
 	}
 
 	/// Check if a type should not be shown as an inlay hint

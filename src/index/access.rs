@@ -10,12 +10,12 @@ use crate::prelude::*;
 use dashmap::DashMap;
 use smart_default::SmartDefault;
 
-use super::{ModuleName, RecordId, Symbol, _G, _I, _R};
+use super::{_G, _I, _R, ModuleName, RecordId, Symbol};
 
 /// Represents a single access rule from ir.model.access.csv.
 ///
 /// CSV format: id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AccessRule {
 	/// The XML ID of this access rule (e.g., "access_sale_order_user")
 	pub id: ImStr,
@@ -85,6 +85,13 @@ pub struct AccessIndex {
 }
 
 impl AccessIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+		self.by_model.clear();
+		self.by_group.clear();
+		self.by_module.clear();
+	}
 	/// Insert an access rule into the index.
 	pub fn insert(&self, rule: AccessRule) {
 		let qualified_id: AccessRuleId = _I(rule.qualified_id()).into();

@@ -136,6 +136,23 @@
 					"default": true,
 					"markdownDescription": "Enable the built-in RELAX NG (`odoo.rng`) schema assistance — element/attribute completions and hover documentation — provided by the language server for all editors. Disable this to rely solely on an external XML schema provider such as the [RedHat XML extension](https://marketplace.visualstudio.com/items?itemName=redhat.vscode-xml)."
 				},
+				"odoo-lsp.index.cache": {
+					"type": "boolean",
+					"scope": "window",
+					"default": true,
+					"markdownDescription": "Keep the result of indexing each module on disk and reuse it for as long as the module's files are unchanged. Shared by all projects; run `odoo-lsp cache` to inspect or clear it."
+				},
+				"odoo-lsp.index.cacheDir": {
+					"type": "string",
+					"scope": "window",
+					"markdownDescription": "Where the index cache lives. Defaults to the user's cache directory."
+				},
+				"odoo-lsp.index.vendored": {
+					"type": "boolean",
+					"scope": "window",
+					"default": false,
+					"markdownDescription": "Also index vendored libraries (`static/lib`) and migration scripts. They define no models, records or components and make up a sizeable part of what would have to be parsed."
+				},
 				"odoo-lsp.module.roots": {
 					"type": "array",
 					"scope": "resource",

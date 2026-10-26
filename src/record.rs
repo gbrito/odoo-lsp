@@ -5,9 +5,9 @@ use xmlparser::{ElementEnd, Token, Tokenizer};
 
 use crate::prelude::*;
 
-use crate::index::{ModuleName, PathSymbol, RecordId, _I, _R};
+use crate::index::{_I, _R, ModuleName, PathSymbol, RecordId};
 use crate::model::ModelName;
-use crate::{errloc, some, ImStr};
+use crate::{ImStr, errloc, some};
 
 #[rustfmt::skip]
 query! {
@@ -20,7 +20,7 @@ query! {
   (#eq? @_key "xml_id"))
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Record {
 	pub deleted: bool,
 	pub id: ImStr,
@@ -31,7 +31,7 @@ pub struct Record {
 }
 
 /// Used for data not essential to the record itself, but for other bookkeeping purposes.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum RecordMetadata {
 	View(ModelName),
 	/// `<record model="ir.config_parameter"><field name="key">..</field></record>`

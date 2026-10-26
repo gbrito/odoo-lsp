@@ -83,7 +83,7 @@ use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
 
 use odoo_lsp::backend::Backend;
 use odoo_lsp::index::Interner;
-use odoo_lsp::utils::{CatchPanic, Spawn};
+use odoo_lsp::utils::{CatchPanic, Deadline, Spawn};
 
 mod cli;
 
@@ -92,6 +92,11 @@ pub use odoo_lsp::*;
 
 #[cfg(unix)]
 mod stdio;
+
+// The static (musl) build: its own allocator serialises the parallel indexing.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
 	let args = std::env::args().collect::<Vec<_>>();
@@ -134,7 +139,10 @@ fn main() {
 			.finish();
 
 		let service = tower::ServiceBuilder::new()
-			.layer(tower::timeout::TimeoutLayer::new(Duration::from_secs(30)))
+			.layer_fn(|inner| Deadline {
+				inner,
+				after: Duration::from_secs(30),
+			})
 			.layer_fn(Spawn)
 			.layer_fn(CatchPanic)
 			.service(service);

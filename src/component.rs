@@ -12,7 +12,7 @@ use crate::utils::MinLoc;
 
 pub type ComponentName = Symbol<Component>;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Component {
 	pub location: Option<MinLoc>,
 	pub subcomponents: Vec<ComponentName>,
@@ -30,7 +30,7 @@ pub struct Component {
 	pub refs: Vec<ImStr>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum ComponentTemplate {
 	Name(TemplateName),
 	Inline(Range),
@@ -52,7 +52,7 @@ impl Component {
 #[derive(Debug)]
 pub enum Prop {}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PropDescriptor {
 	pub location: MinLoc,
 	pub type_: PropType,
@@ -71,5 +71,17 @@ bitflags::bitflags! {
 		const    Array = 1 << 6;
 
 		const Any = !0;
+	}
+}
+
+impl serde::Serialize for PropType {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_u8(self.bits())
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for PropType {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		<u8 as serde::Deserialize>::deserialize(deserializer).map(Self::from_bits_retain)
 	}
 }

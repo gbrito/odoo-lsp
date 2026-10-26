@@ -6,11 +6,11 @@ use tree_sitter::{QueryCursor, StreamingIterator, Tree};
 
 use crate::prelude::*;
 
+use crate::ImStr;
 use crate::backend::Backend;
 use crate::backend::Text;
 use crate::index::{_G, JsQuery};
 use crate::model::PropertyKind;
-use crate::ImStr;
 use crate::python::extract_string_needle_at_offset;
 use crate::some;
 use crate::utils::{ByteOffset, MaxVec, RangeExt, span_conv, uri_to_path};
@@ -46,15 +46,15 @@ query! {
 (class_declaration
   name: (identifier) @CLASS_NAME)
 
-// Function declarations  
+// Function declarations
 (function_declaration
   name: (identifier) @FUNCTION_NAME)
 
 // Export statements with named exports
 (export_statement
   declaration: (lexical_declaration
-    (variable_declarator
-      name: (identifier) @EXPORT_NAME)))
+	(variable_declarator
+	  name: (identifier) @EXPORT_NAME)))
 }
 
 // Query for useService() calls - to provide service name completions
@@ -74,7 +74,7 @@ query! {
 // Hook calls: useXxx(...) or onXxx(...)
 (call_expression
   function: (identifier) @HOOK_NAME
-    (#match? @HOOK_NAME "^(use[A-Z]|on(Mounted|WillStart|WillUpdateProps|WillRender|Rendered|Patched|WillUnmount|WillDestroy|Error))")
+	(#match? @HOOK_NAME "^(use[A-Z]|on(Mounted|WillStart|WillUpdateProps|WillRender|Rendered|Patched|WillUnmount|WillDestroy|Error))")
   arguments: (arguments . (string)? @FIRST_STRING_ARG))
 }
 
@@ -95,7 +95,11 @@ impl Backend {
 		let file_path = uri_to_path(uri)?;
 		let ast = self
 			.ast_map
-			.get(file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?)
+			.get(
+				file_path
+					.to_str()
+					.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?,
+			)
 			.ok_or_else(|| errloc!("Did not build AST for {}", uri.path().as_str()))?;
 		let ByteOffset(offset) = rope_conv(params.text_document_position_params.position, rope);
 		let contents = Cow::from(rope);
@@ -125,10 +129,10 @@ impl Backend {
 						let range = capture.node.byte_range();
 						if range.contains(&offset) {
 							let service_name = &contents[range.shrink(1)];
-							if let Some(service) = self.index.services.get(&ImStr::from(service_name.as_ref())) {
-								if let Some(loc) = &service.location {
-									return Ok(Some(loc.clone().into()));
-								}
+							if let Some(service) = self.index.services.get(&ImStr::from(service_name))
+								&& let Some(loc) = &service.location
+							{
+								return Ok(Some(loc.clone().into()));
 							}
 						}
 					}
@@ -194,7 +198,11 @@ impl Backend {
 		let file_path = uri_to_path(uri)?;
 		let ast = self
 			.ast_map
-			.get(file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?)
+			.get(
+				file_path
+					.to_str()
+					.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?,
+			)
 			.ok_or_else(|| errloc!("Did not build AST for {}", uri.path().as_str()))?;
 		let ByteOffset(offset) = rope_conv(params.text_document_position.position, rope);
 		let contents = Cow::from(rope);
@@ -235,7 +243,11 @@ impl Backend {
 		let file_path = uri_to_path(uri)?;
 		let ast = self
 			.ast_map
-			.get(file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?)
+			.get(
+				file_path
+					.to_str()
+					.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?,
+			)
 			.ok_or_else(|| errloc!("Did not build AST for {}", uri.path().as_str()))?;
 		let ByteOffset(offset) = rope_conv(params.position, rope);
 		let contents = Cow::from(rope);
@@ -265,7 +277,11 @@ impl Backend {
 		let file_path = uri_to_path(uri)?;
 		let ast = self
 			.ast_map
-			.get(file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?)
+			.get(
+				file_path
+					.to_str()
+					.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?,
+			)
 			.ok_or_else(|| errloc!("Did not build AST for {}", uri.path().as_str()))?;
 		let ByteOffset(offset) = rope_conv(params.text_document_position_params.position, rope);
 		let contents = Cow::from(rope);
@@ -314,8 +330,9 @@ impl Backend {
 					let range = hook_node.byte_range();
 					if range.contains(&offset) {
 						let hook_name = &contents[range.clone()];
-						if let Some(hook_def) = self.index.hooks.get(&ImStr::from(hook_name.as_ref())) {
-							let mut markdown = format!("**{}**\n\n```typescript\n{}\n```", hook_def.name, hook_def.signature);
+						if let Some(hook_def) = self.index.hooks.get(&ImStr::from(hook_name)) {
+							let mut markdown =
+								format!("**{}**\n\n```typescript\n{}\n```", hook_def.name, hook_def.signature);
 							if let Some(desc) = &hook_def.description {
 								markdown.push_str("\n\n");
 								markdown.push_str(desc);
@@ -336,45 +353,59 @@ impl Backend {
 				// Check if hovering over service name in useService("xxx")
 				if let Some(hook_node) = hook_name_node {
 					let hook_name = &contents[hook_node.byte_range()];
-					if hook_name == "useService" {
-						if let Some(arg_node) = first_string_arg_node {
-							let range = arg_node.byte_range();
-							if range.contains(&offset) {
-								let service_name = &contents[range.shrink(1)];
-								if let Some(service) = self.index.services.get(&ImStr::from(service_name.as_ref())) {
-									let mut markdown = format!("**Service: {}**", service.name);
-									
-									if !service.async_methods.is_empty() {
-										markdown.push_str("\n\n**Async methods:** ");
-										markdown.push_str(&service.async_methods.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(", "));
-									}
-									
-									if !service.dependencies.is_empty() {
-										markdown.push_str("\n\n**Dependencies:** ");
-										markdown.push_str(&service.dependencies.iter().map(|d| format!("`{}`", d)).collect::<Vec<_>>().join(", "));
-									}
-									
-									if let Some(module) = &service.module {
-										markdown.push_str(&format!("\n\n*Module: {}*", module));
-									}
+					if hook_name == "useService"
+						&& let Some(arg_node) = first_string_arg_node
+					{
+						let range = arg_node.byte_range();
+						if range.contains(&offset) {
+							let service_name = &contents[range.shrink(1)];
+							if let Some(service) = self.index.services.get(&ImStr::from(service_name)) {
+								let mut markdown = format!("**Service: {}**", service.name);
 
-									return Ok(Some(Hover {
-										contents: HoverContents::Markup(MarkupContent {
-											kind: MarkupKind::Markdown,
-											value: markdown,
-										}),
-										range: Some(span_conv(arg_node.range())),
-									}));
-								} else {
-									// Unknown service
-									return Ok(Some(Hover {
-										contents: HoverContents::Markup(MarkupContent {
-											kind: MarkupKind::Markdown,
-											value: format!("**Unknown service:** `{}`", service_name),
-										}),
-										range: Some(span_conv(arg_node.range())),
-									}));
+								if !service.async_methods.is_empty() {
+									markdown.push_str("\n\n**Async methods:** ");
+									markdown.push_str(
+										&service
+											.async_methods
+											.iter()
+											.map(|m| format!("`{}`", m))
+											.collect::<Vec<_>>()
+											.join(", "),
+									);
 								}
+
+								if !service.dependencies.is_empty() {
+									markdown.push_str("\n\n**Dependencies:** ");
+									markdown.push_str(
+										&service
+											.dependencies
+											.iter()
+											.map(|d| format!("`{}`", d))
+											.collect::<Vec<_>>()
+											.join(", "),
+									);
+								}
+
+								if let Some(module) = &service.module {
+									markdown.push_str(&format!("\n\n*Module: {}*", module));
+								}
+
+								return Ok(Some(Hover {
+									contents: HoverContents::Markup(MarkupContent {
+										kind: MarkupKind::Markdown,
+										value: markdown,
+									}),
+									range: Some(span_conv(arg_node.range())),
+								}));
+							} else {
+								// Unknown service
+								return Ok(Some(Hover {
+									contents: HoverContents::Markup(MarkupContent {
+										kind: MarkupKind::Markdown,
+										value: format!("**Unknown service:** `{}`", service_name),
+									}),
+									range: Some(span_conv(arg_node.range())),
+								}));
 							}
 						}
 					}
@@ -528,12 +559,15 @@ impl Backend {
 
 		// Check for hook name completion (when typing an identifier that starts with "use" or "on")
 		// We need to detect if user is typing a potential hook call
-		if let Some(node) = ast.root_node().named_descendant_for_byte_range(offset.saturating_sub(10), offset) {
+		if let Some(node) = ast
+			.root_node()
+			.named_descendant_for_byte_range(offset.saturating_sub(10), offset)
+		{
 			// Check if we're in an identifier context that could be a hook
-			let in_identifier = node.kind() == "identifier" 
+			let in_identifier = node.kind() == "identifier"
 				|| node.kind() == "property_identifier"
 				|| (node.kind() == "call_expression" && offset <= node.byte_range().start + 20);
-			
+
 			if in_identifier {
 				// Find the identifier text being typed
 				let start = if node.kind() == "identifier" || node.kind() == "property_identifier" {
@@ -541,22 +575,30 @@ impl Backend {
 				} else {
 					// Try to find start of current word
 					let mut start = offset;
-					while start > 0 && contents.as_bytes().get(start - 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+					while start > 0
+						&& contents
+							.as_bytes()
+							.get(start - 1)
+							.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+					{
 						start -= 1;
 					}
 					start
 				};
-				
+
 				let prefix = &contents[start..offset];
-				
+
 				// Only complete if prefix looks like a hook (starts with "use" or "on")
-				let is_hook_prefix = prefix.starts_with("use") || prefix.starts_with("on") 
-					|| prefix == "us" || prefix == "u" || prefix == "o";
-				
-				if is_hook_prefix && prefix.len() >= 1 {
+				let is_hook_prefix = prefix.starts_with("use")
+					|| prefix.starts_with("on")
+					|| prefix == "us"
+					|| prefix == "u"
+					|| prefix == "o";
+
+				if is_hook_prefix && !prefix.is_empty() {
 					let lifecycle_only = prefix.starts_with("on") || prefix == "o";
 					let lsp_range = rope_conv(ByteOffset(start)..ByteOffset(offset), rope);
-					
+
 					let mut items = Vec::new();
 					for hook in self.index.hooks.iter() {
 						// Filter based on prefix type
@@ -567,7 +609,7 @@ impl Backend {
 						if !lifecycle_only && hook_is_lifecycle {
 							continue;
 						}
-						
+
 						if hook.name.starts_with(prefix) {
 							items.push(CompletionItem {
 								label: hook.name.to_string(),
@@ -589,11 +631,11 @@ impl Backend {
 							});
 						}
 					}
-					
+
 					if !items.is_empty() {
 						// Sort by name
 						items.sort_by(|a, b| a.label.cmp(&b.label));
-						
+
 						return Ok(Some(CompletionResponse::List(CompletionList {
 							is_incomplete: false,
 							items,
@@ -765,13 +807,11 @@ impl Backend {
 
 	/// Extract document symbols from JavaScript/OWL files.
 	/// Returns OWL components and exported functions/classes as symbols.
-	pub fn js_document_symbols(
-		&self,
-		uri: &Uri,
-		rope: RopeSlice<'_>,
-	) -> anyhow::Result<Option<Vec<DocumentSymbol>>> {
+	pub fn js_document_symbols(&self, uri: &Uri, rope: RopeSlice<'_>) -> anyhow::Result<Option<Vec<DocumentSymbol>>> {
 		let file_path = uri_to_path(uri)?;
-		let file_path_str = file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?;
+		let file_path_str = file_path
+			.to_str()
+			.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?;
 		let ast = some!(self.ast_map.get(file_path_str));
 		let contents = Cow::from(rope);
 
@@ -787,9 +827,17 @@ impl Backend {
 						let node = capture.node;
 						let name = &contents[node.byte_range()];
 						let parent = node.parent();
-						let class_node = parent.and_then(|p| if p.kind() == "class_declaration" || p.kind() == "class" { Some(p) } else { None });
+						let class_node = parent.and_then(|p| {
+							if p.kind() == "class_declaration" || p.kind() == "class" {
+								Some(p)
+							} else {
+								None
+							}
+						});
 
-						let range = class_node.map(|c| span_conv(c.range())).unwrap_or_else(|| span_conv(node.range()));
+						let range = class_node
+							.map(|c| span_conv(c.range()))
+							.unwrap_or_else(|| span_conv(node.range()));
 						let selection_range = span_conv(node.range());
 
 						#[allow(deprecated)]
@@ -808,9 +856,17 @@ impl Backend {
 						let node = capture.node;
 						let name = &contents[node.byte_range()];
 						let parent = node.parent();
-						let func_node = parent.and_then(|p| if p.kind() == "function_declaration" { Some(p) } else { None });
+						let func_node = parent.and_then(|p| {
+							if p.kind() == "function_declaration" {
+								Some(p)
+							} else {
+								None
+							}
+						});
 
-						let range = func_node.map(|f| span_conv(f.range())).unwrap_or_else(|| span_conv(node.range()));
+						let range = func_node
+							.map(|f| span_conv(f.range()))
+							.unwrap_or_else(|| span_conv(node.range()));
 						let selection_range = span_conv(node.range());
 
 						#[allow(deprecated)]
@@ -881,14 +937,14 @@ impl Backend {
 					if capture.index == UseServiceQuery::ServiceArg as u32 {
 						let range = capture.node.byte_range();
 						let service_name = &contents[range.shrink(1)];
-						
+
 						// Skip empty strings (placeholder during typing)
 						if service_name.is_empty() {
 							continue;
 						}
-						
+
 						// Check if service exists
-						if !self.index.services.contains_key(&ImStr::from(service_name.as_ref())) {
+						if !self.index.services.contains_key(&ImStr::from(service_name)) {
 							diagnostics.push(Diagnostic {
 								range: span_conv(capture.node.range()),
 								severity: Some(DiagnosticSeverity::WARNING),

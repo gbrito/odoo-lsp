@@ -147,6 +147,31 @@ RUST_LOG=odoo_lsp=debug code ..
 This will enable debug logs for the _LSP server_ itself, which can be seen via your editor's logging mechanism.
 Please include these logs when opening an issue.
 
+### Index cache
+
+The result of indexing each module is cached on disk (`~/.cache/odoo-lsp`, or `%LOCALAPPDATA%\odoo-lsp`),
+keyed by the sizes and modification times of the module's files, so only modules that changed are parsed again.
+Whole addons paths are cached in the background, which means other projects on the same Odoo version start warm too.
+
+```shell
+odoo-lsp cache        # where it is and how big
+odoo-lsp cache clear  # start over; try this first if results look stale
+```
+
+It can be tuned in `.odoo_lsp` (the values shown are the defaults):
+
+```json
+{
+  "index": {
+    "cache": true,
+    "cacheDir": null,
+    "vendored": false
+  }
+}
+```
+
+`vendored` additionally indexes vendored libraries (`static/lib`) and migration scripts.
+
 ## Development
 
 Don't know where to start? Run `cargo doc --bin odoo-lsp` for a quick overview of the codebase. All contributions welcome!

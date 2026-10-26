@@ -26,7 +26,9 @@ impl Backend {
 		damage_zone: Option<ByteRange>,
 		diagnostics: &mut Vec<Diagnostic>,
 	) {
-		let Some(ast) = self.ast_map.get(path) else {
+		// A copy (trees are reference-counted): holding the shard while diagnosing would make
+		// `update_ast` of any document sharing it fail on contention.
+		let Some(ast) = self.ast_map.get(path).map(|ast| ast.clone()) else {
 			warn!("Did not build AST for {path}");
 			return;
 		};
@@ -75,6 +77,7 @@ impl Backend {
 			.collect::<Vec<_>>();
 		let mut cursor = QueryCursor::new();
 		let mut this_model = ThisModel::default();
+		let mut diagnosed_scopes = std::collections::HashSet::new();
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
 		while let Some(match_) = matches.next() {
 			let mut field_descriptors = vec![];
@@ -200,7 +203,10 @@ impl Backend {
 						let descriptor = &contents[capture.node.byte_range()];
 						if matches!(
 							descriptor,
-							"comodel_name" | "domain" | "compute" | "search" | "inverse" | "related" | "groups" | "definition"
+							"comodel_name"
+								| "domain" | "compute" | "search"
+								| "inverse" | "related" | "groups"
+								| "definition"
 						) {
 							field_descriptors.push((descriptor, desc_value));
 						}
@@ -237,7 +243,8 @@ impl Backend {
 						);
 					}
 					Some(PyCompletions::Scope) => {
-						if !in_active_root(capture.node.byte_range()) {
+						// a method decorated by more than `@api.depends` matches two patterns
+						if !in_active_root(capture.node.byte_range()) || !diagnosed_scopes.insert(capture.node.id()) {
 							continue;
 						}
 						self.diagnose_python_scope(root, capture.node, &contents, diagnostics, path);
@@ -320,7 +327,7 @@ impl Backend {
 						}
 						let range = node.byte_range().shrink(1);
 						let groups_str = &contents[range.clone()];
-						
+
 						// Parse comma-separated group IDs
 						let mut start = range.start;
 						let mut slice = groups_str;
@@ -329,13 +336,13 @@ impl Backend {
 							let xmlid = xmlid.trim();
 							let xmlid_range = start..start + xmlid.len();
 							start = xmlid_range.end + 1; // +1 for the comma
-							
+
 							if !xmlid.is_empty() {
 								let mut id_found = false;
 								if let Some(id) = _G(xmlid) {
 									id_found = self.index.records.contains_key(&id);
 								}
-								
+
 								if !id_found {
 									diagnostics.push(Diagnostic {
 										range: rope_conv(xmlid_range.map_unit(ByteOffset), rope),
@@ -345,20 +352,14 @@ impl Backend {
 									});
 								}
 							}
-							
+
 							slice = rest;
 						}
 					}
 					"definition" => {
 						// Validate definition parameter for Properties fields
 						// Format: "many2one_field.properties_definition_field"
-						self.diagnose_properties_definition(
-							rope,
-							diagnostics,
-							&contents,
-							this_model.inner,
-							node,
-						);
+						self.diagnose_properties_definition(rope, diagnostics, &contents, this_model.inner, node);
 					}
 					_ => {}
 				}
@@ -369,15 +370,17 @@ impl Backend {
 				let has_definition = field_descriptors.iter().any(|(desc, _)| *desc == "definition");
 				if !has_definition {
 					// Find the field type node to attach the warning
-					if let Some(field_type_node) = match_.nodes_for_capture_index(PyCompletions::FieldType as _).next() {
-						if &contents[field_type_node.byte_range()] == "Properties" {
-							diagnostics.push(Diagnostic {
-								range: rope_conv(field_type_node.byte_range().map_unit(ByteOffset), rope),
-								message: "Properties field should have a 'definition' parameter specifying the definition source".to_string(),
-								severity: Some(DiagnosticSeverity::WARNING),
-								..Default::default()
-							});
-						}
+					if let Some(field_type_node) = match_.nodes_for_capture_index(PyCompletions::FieldType as _).next()
+						&& &contents[field_type_node.byte_range()] == "Properties"
+					{
+						diagnostics.push(Diagnostic {
+							range: rope_conv(field_type_node.byte_range().map_unit(ByteOffset), rope),
+							message:
+								"Properties field should have a 'definition' parameter specifying the definition source"
+									.to_string(),
+							severity: Some(DiagnosticSeverity::WARNING),
+							..Default::default()
+						});
 					}
 				}
 			}
@@ -462,15 +465,14 @@ impl Backend {
 
 			// Check if this is a _name assignment
 			let attr_name = &contents[capture.byte_range()];
-			if attr_name == "_name" {
-				if let Some(name_value) = super::python_next_named_sibling(capture) {
-					if name_value.kind() == "string" {
-						let name_range = name_value.byte_range().shrink(1);
-						if !name_range.is_empty() {
-							model_info.name = Some(contents[name_range.clone()].to_string());
-							model_info.name_range = Some(name_range);
-						}
-					}
+			if attr_name == "_name"
+				&& let Some(name_value) = super::python_next_named_sibling(capture)
+				&& name_value.kind() == "string"
+			{
+				let name_range = name_value.byte_range().shrink(1);
+				if !name_range.is_empty() {
+					model_info.name = Some(contents[name_range.clone()].to_string());
+					model_info.name_range = Some(name_range);
 				}
 			}
 		}
@@ -488,22 +490,22 @@ impl Backend {
 			}
 
 			// Check if model has access rules
-			if let Some(model_key) = _G(model_name) {
-				if !self.index.access_rules.has_rules_for_model(&model_key.into()) {
-					// Emit diagnostic at the _name value location
-					if let Some(name_range) = &model_info.name_range {
-						diagnostics.push(Diagnostic {
-							range: rope_conv(name_range.clone().map_unit(ByteOffset), rope),
-							severity: Some(DiagnosticSeverity::WARNING),
-							message: format!(
-								"Model `{}` has no access rules defined. Consider adding rules in security/ir.model.access.csv",
-								model_name
-							),
-							..Default::default()
-						});
-						// Only emit once per file
-						return;
-					}
+			if let Some(model_key) = _G(model_name)
+				&& !self.index.access_rules.has_rules_for_model(&model_key.into())
+			{
+				// Emit diagnostic at the _name value location
+				if let Some(name_range) = &model_info.name_range {
+					diagnostics.push(Diagnostic {
+						range: rope_conv(name_range.clone().map_unit(ByteOffset), rope),
+						severity: Some(DiagnosticSeverity::WARNING),
+						message: format!(
+							"Model `{}` has no access rules defined. Consider adding rules in security/ir.model.access.csv",
+							model_name
+						),
+						..Default::default()
+					});
+					// Only emit once per file
+					return;
 				}
 			}
 		}
@@ -1005,7 +1007,7 @@ impl Backend {
 					// May be wrapped in parentheses for line continuation
 					let tuple_node = if child.kind() == "parenthesized_expression" {
 						// Unwrap parenthesized expression to get the actual tuple
-						match child.named_child(0) {
+						match child.python_nth_named_child::<0>() {
 							Some(inner) if inner.kind() == "tuple" => inner,
 							_ => continue,
 						}
@@ -1110,24 +1112,24 @@ impl Backend {
 
 		// Validate structure
 		let validation = domain::validate_domain_structure(&elements);
-		if !validation.is_valid {
-			if let Some(error_msg) = validation.error {
-				// Determine the range for the diagnostic
-				let diag_range = if let Some(pos) = validation.error_position {
-					// Error at specific element
-					element_ranges.get(pos).cloned().unwrap_or(domain_node.byte_range())
-				} else {
-					// General structure error - use the whole domain
-					domain_node.byte_range()
-				};
+		if !validation.is_valid
+			&& let Some(error_msg) = validation.error
+		{
+			// Determine the range for the diagnostic
+			let diag_range = if let Some(pos) = validation.error_position {
+				// Error at specific element
+				element_ranges.get(pos).cloned().unwrap_or(domain_node.byte_range())
+			} else {
+				// General structure error - use the whole domain
+				domain_node.byte_range()
+			};
 
-				diagnostics.push(Diagnostic {
-					range: rope_conv(diag_range.map_unit(ByteOffset), rope),
-					severity: Some(DiagnosticSeverity::ERROR),
-					message: error_msg,
-					..Default::default()
-				});
-			}
+			diagnostics.push(Diagnostic {
+				range: rope_conv(diag_range.map_unit(ByteOffset), rope),
+				severity: Some(DiagnosticSeverity::ERROR),
+				message: error_msg,
+				..Default::default()
+			});
 		}
 	}
 
@@ -1246,67 +1248,58 @@ impl Backend {
 
 		// Check operator-field type compatibility (emit warnings for unusual combinations)
 		// Skip this check for subdomain operators ('any', 'not any') as they have specialized error handling
-		if !domain::is_subdomain_operator(operator) {
-			if let Some(field_node) = field_node {
-				if field_node.kind() == "string" {
-					let field_range = field_node.byte_range();
-					if field_range.len() >= 3 {
-						let field_name = &contents[field_range.shrink(1)];
-						let base_field_name = field_name.split('.').next().unwrap_or(field_name);
-						
-						// Get field type
-						if let Some(model_key) = _G(model_name) {
-							if let Some(entry) = self.index.models.populate_properties(model_key.into(), &[]) {
-								if let Some(fields) = entry.fields.as_ref() {
-									if let Some(field_key) = _G(base_field_name) {
-										if let Some(field) = fields.get(&field_key) {
-											let type_str = _R(field.type_);
-											let field_type = domain::FieldTypeCategory::from_field_type(type_str);
-											let (_, is_warning) = field_type.check_operator(operator);
-											
-											if is_warning {
-												diagnostics.push(Diagnostic {
-													range: rope_conv(operator_range.clone().map_unit(ByteOffset), rope),
-													severity: Some(DiagnosticSeverity::WARNING),
-													message: format!(
-														"Operator `{}` is unusual for {} field `{}`",
-														operator, type_str, base_field_name
-													),
-													..Default::default()
-												});
-											}
-										}
-									}
-								}
-							}
-						}
+		if !domain::is_subdomain_operator(operator)
+			&& let Some(field_node) = field_node
+			&& field_node.kind() == "string"
+		{
+			let field_range = field_node.byte_range();
+			if field_range.len() >= 3 {
+				let field_name = &contents[field_range.shrink(1)];
+				let base_field_name = field_name.split('.').next().unwrap_or(field_name);
+
+				// Get field type
+				if let Some(model_key) = _G(model_name)
+					&& let Some(entry) = self.index.models.populate_properties(model_key.into(), &[])
+					&& let Some(fields) = entry.fields.as_ref()
+					&& let Some(field_key) = _G(base_field_name)
+					&& let Some(field) = fields.get(&field_key)
+				{
+					let type_str = _R(field.type_);
+					let field_type = domain::FieldTypeCategory::from_field_type(type_str);
+					let (_, is_warning) = field_type.check_operator(operator);
+
+					if is_warning {
+						diagnostics.push(Diagnostic {
+							range: rope_conv(operator_range.clone().map_unit(ByteOffset), rope),
+							severity: Some(DiagnosticSeverity::WARNING),
+							message: format!(
+								"Operator `{}` is unusual for {} field `{}`",
+								operator, type_str, base_field_name
+							),
+							..Default::default()
+						});
 					}
 				}
 			}
 		}
 
 		// Validate value type for 'in' and 'not in' operators
-		if domain::LIST_VALUE_OPERATORS.contains(domain::normalize_operator(&operator.to_lowercase())) {
-			if let Some(value_node) = value_node {
-				// 'in' and 'not in' require list/tuple values
-				if !matches!(value_node.kind(), "list" | "tuple" | "parenthesized_expression") {
-					// Check if it's a parenthesized list/tuple
-					let is_paren_list = value_node.kind() == "parenthesized_expression"
-						&& value_node.named_child(0).map(|c| matches!(c.kind(), "list" | "tuple")).unwrap_or(false);
-					
-					if !is_paren_list {
-						diagnostics.push(Diagnostic {
-							range: rope_conv(value_node.byte_range().map_unit(ByteOffset), rope),
-							severity: Some(DiagnosticSeverity::ERROR),
-							message: format!(
-								"Operator `{}` requires a list or tuple value, got {}",
-								operator,
-								value_node.kind()
-							),
-							..Default::default()
-						});
-					}
-				}
+		if domain::LIST_VALUE_OPERATORS.contains(domain::normalize_operator(&operator.to_lowercase()))
+			&& let Some(value_node) = value_node
+		{
+			// 'in' and 'not in' require a collection. Only a literal is known not to be one: an
+			// expression (`self.ids`, a variable, a recordset, a `Query`) usually is one at runtime.
+			if is_scalar_literal(value_node) {
+				diagnostics.push(Diagnostic {
+					range: rope_conv(value_node.byte_range().map_unit(ByteOffset), rope),
+					severity: Some(DiagnosticSeverity::ERROR),
+					message: format!(
+						"Operator `{}` requires a list or tuple value, got {}",
+						operator,
+						value_node.kind()
+					),
+					..Default::default()
+				});
 			}
 		}
 
@@ -1361,12 +1354,13 @@ impl Backend {
 				);
 			} else {
 				// Field is not relational or doesn't exist
-				if let Some(model_key) = _G(model_name) {
-					if let Some(entry) = self.index.models.populate_properties(model_key.into(), &[]) {
-						if let Some(fields) = entry.fields.as_ref() {
-							if let Some(field_key) = _G(base_field_name) {
-								if fields.contains_key(&field_key) {
-									diagnostics.push(Diagnostic {
+				if let Some(model_key) = _G(model_name)
+					&& let Some(entry) = self.index.models.populate_properties(model_key.into(), &[])
+					&& let Some(fields) = entry.fields.as_ref()
+					&& let Some(field_key) = _G(base_field_name)
+					&& fields.contains_key(&field_key)
+				{
+					diagnostics.push(Diagnostic {
 										range: rope_conv(operator_range.map_unit(ByteOffset), rope),
 										severity: Some(DiagnosticSeverity::ERROR),
 										message: format!(
@@ -1376,10 +1370,6 @@ impl Backend {
 										),
 										..Default::default()
 									});
-								}
-							}
-						}
-					}
 				}
 			}
 		}
@@ -1407,19 +1397,19 @@ impl Backend {
 		let value_node = children.next();
 
 		// Validate field name (first element)
-		if let Some(field_node) = field_node {
-			if field_node.kind() == "string" {
-				self.diagnose_mapped(
-					rope,
-					diagnostics,
-					contents,
-					root,
-					Some(comodel_name),
-					match_,
-					field_node.byte_range(),
-					true,
-				);
-			}
+		if let Some(field_node) = field_node
+			&& field_node.kind() == "string"
+		{
+			self.diagnose_mapped(
+				rope,
+				diagnostics,
+				contents,
+				root,
+				Some(comodel_name),
+				match_,
+				field_node.byte_range(),
+				true,
+			);
 		}
 
 		// Validate operator (second element)
@@ -1456,67 +1446,58 @@ impl Backend {
 
 		// Check operator-field type compatibility (emit warnings for unusual combinations)
 		// Skip this check for subdomain operators ('any', 'not any') as they have specialized error handling
-		if !domain::is_subdomain_operator(operator) {
-			if let Some(field_node) = field_node {
-				if field_node.kind() == "string" {
-					let field_range = field_node.byte_range();
-					if field_range.len() >= 3 {
-						let field_name = &contents[field_range.shrink(1)];
-						let base_field_name = field_name.split('.').next().unwrap_or(field_name);
-						
-						// Get field type
-						if let Some(model_key) = _G(comodel_name) {
-							if let Some(entry) = self.index.models.populate_properties(model_key.into(), &[]) {
-								if let Some(fields) = entry.fields.as_ref() {
-									if let Some(field_key) = _G(base_field_name) {
-										if let Some(field) = fields.get(&field_key) {
-											let type_str = _R(field.type_);
-											let field_type = domain::FieldTypeCategory::from_field_type(type_str);
-											let (_, is_warning) = field_type.check_operator(operator);
-											
-											if is_warning {
-												diagnostics.push(Diagnostic {
-													range: rope_conv(operator_range.clone().map_unit(ByteOffset), rope),
-													severity: Some(DiagnosticSeverity::WARNING),
-													message: format!(
-														"Operator `{}` is unusual for {} field `{}`",
-														operator, type_str, base_field_name
-													),
-													..Default::default()
-												});
-											}
-										}
-									}
-								}
-							}
-						}
+		if !domain::is_subdomain_operator(operator)
+			&& let Some(field_node) = field_node
+			&& field_node.kind() == "string"
+		{
+			let field_range = field_node.byte_range();
+			if field_range.len() >= 3 {
+				let field_name = &contents[field_range.shrink(1)];
+				let base_field_name = field_name.split('.').next().unwrap_or(field_name);
+
+				// Get field type
+				if let Some(model_key) = _G(comodel_name)
+					&& let Some(entry) = self.index.models.populate_properties(model_key.into(), &[])
+					&& let Some(fields) = entry.fields.as_ref()
+					&& let Some(field_key) = _G(base_field_name)
+					&& let Some(field) = fields.get(&field_key)
+				{
+					let type_str = _R(field.type_);
+					let field_type = domain::FieldTypeCategory::from_field_type(type_str);
+					let (_, is_warning) = field_type.check_operator(operator);
+
+					if is_warning {
+						diagnostics.push(Diagnostic {
+							range: rope_conv(operator_range.clone().map_unit(ByteOffset), rope),
+							severity: Some(DiagnosticSeverity::WARNING),
+							message: format!(
+								"Operator `{}` is unusual for {} field `{}`",
+								operator, type_str, base_field_name
+							),
+							..Default::default()
+						});
 					}
 				}
 			}
 		}
 
 		// Validate value type for 'in' and 'not in' operators
-		if domain::LIST_VALUE_OPERATORS.contains(domain::normalize_operator(&operator.to_lowercase())) {
-			if let Some(value_node) = value_node {
-				// 'in' and 'not in' require list/tuple values
-				if !matches!(value_node.kind(), "list" | "tuple" | "parenthesized_expression") {
-					// Check if it's a parenthesized list/tuple
-					let is_paren_list = value_node.kind() == "parenthesized_expression"
-						&& value_node.named_child(0).map(|c| matches!(c.kind(), "list" | "tuple")).unwrap_or(false);
-					
-					if !is_paren_list {
-						diagnostics.push(Diagnostic {
-							range: rope_conv(value_node.byte_range().map_unit(ByteOffset), rope),
-							severity: Some(DiagnosticSeverity::ERROR),
-							message: format!(
-								"Operator `{}` requires a list or tuple value, got {}",
-								operator,
-								value_node.kind()
-							),
-							..Default::default()
-						});
-					}
-				}
+		if domain::LIST_VALUE_OPERATORS.contains(domain::normalize_operator(&operator.to_lowercase()))
+			&& let Some(value_node) = value_node
+		{
+			// 'in' and 'not in' require a collection. Only a literal is known not to be one: an
+			// expression (`self.ids`, a variable, a recordset, a `Query`) usually is one at runtime.
+			if is_scalar_literal(value_node) {
+				diagnostics.push(Diagnostic {
+					range: rope_conv(value_node.byte_range().map_unit(ByteOffset), rope),
+					severity: Some(DiagnosticSeverity::ERROR),
+					message: format!(
+						"Operator `{}` requires a list or tuple value, got {}",
+						operator,
+						value_node.kind()
+					),
+					..Default::default()
+				});
 			}
 		}
 
@@ -1575,13 +1556,14 @@ impl Backend {
 				// Field is not relational or doesn't exist
 				// The field validation in diagnose_mapped will catch non-existent fields,
 				// so we only need to check if it's non-relational
-				if let Some(model_key) = _G(comodel_name) {
-					if let Some(entry) = self.index.models.populate_properties(model_key.into(), &[]) {
-						if let Some(fields) = entry.fields.as_ref() {
-							if let Some(field_key) = _G(base_field_name) {
-								if fields.contains_key(&field_key) {
-									// Field exists but is not relational
-									diagnostics.push(Diagnostic {
+				if let Some(model_key) = _G(comodel_name)
+					&& let Some(entry) = self.index.models.populate_properties(model_key.into(), &[])
+					&& let Some(fields) = entry.fields.as_ref()
+					&& let Some(field_key) = _G(base_field_name)
+					&& fields.contains_key(&field_key)
+				{
+					// Field exists but is not relational
+					diagnostics.push(Diagnostic {
 										range: rope_conv(operator_node_range.clone().map_unit(ByteOffset), rope),
 										severity: Some(DiagnosticSeverity::ERROR),
 										message: format!(
@@ -1591,10 +1573,6 @@ impl Backend {
 										),
 										..Default::default()
 									});
-								}
-							}
-						}
-					}
 				}
 			}
 		}
@@ -1895,11 +1873,7 @@ impl Backend {
 
 	/// Diagnose missing super() calls in overridden methods.
 	/// Warns when a method overrides a parent method but doesn't call super().
-	pub fn diagnose_missing_super(
-		&self,
-		path_sym: PathSymbol,
-		diagnostics: &mut Vec<Diagnostic>,
-	) {
+	pub fn diagnose_missing_super(&self, path_sym: PathSymbol, diagnostics: &mut Vec<Diagnostic>) {
 		// Track where new diagnostics start for sorting later
 		let start_idx = diagnostics.len();
 
@@ -1918,7 +1892,7 @@ impl Backend {
 			let Some(entry) = self.index.models.get(&model_name) else {
 				continue;
 			};
-			
+
 			let Some(methods) = &entry.methods else {
 				continue;
 			};
@@ -1935,9 +1909,10 @@ impl Backend {
 
 					// Find if there's a "parent" location (base or earlier descendant) for this method
 					// The parent is any location that isn't in the current file
-					let parent_loc = method.locations.iter().find(|other_loc| {
-						other_loc.path != path_sym && other_loc.active
-					});
+					let parent_loc = method
+						.locations
+						.iter()
+						.find(|other_loc| other_loc.path != path_sym && other_loc.active);
 
 					let Some(parent_loc) = parent_loc else {
 						// No parent location found - this method is not an override
@@ -1946,19 +1921,15 @@ impl Backend {
 
 					if !loc.calls_super {
 						// Build related information showing parent method location
-						let related_info = Uri::from_file_path(parent_loc.path.to_path())
-							.map(|uri| {
-								vec![DiagnosticRelatedInformation {
-									location: Location {
-										uri,
-										range: parent_loc.range,
-									},
-									message: format!(
-										"Parent method defined in `{}`",
-										_R(model_name)
-									),
-								}]
-							});
+						let related_info = Uri::from_file_path(parent_loc.path.to_path()).map(|uri| {
+							vec![DiagnosticRelatedInformation {
+								location: Location {
+									uri,
+									range: parent_loc.range,
+								},
+								message: format!("Parent method defined in `{}`", _R(model_name)),
+							}]
+						});
 
 						diagnostics.push(Diagnostic {
 							range: loc.range,
@@ -1987,7 +1958,10 @@ impl Backend {
 		root: Node,
 		_module: crate::index::ModuleName,
 	) {
-		use crate::index::{RouteQuery, controller::{AuthType, RouteType}};
+		use crate::index::{
+			RouteQuery,
+			controller::{AuthType, RouteType},
+		};
 
 		let query = RouteQuery::query();
 		let mut cursor = QueryCursor::new();
@@ -1998,17 +1972,12 @@ impl Backend {
 
 		while let Some(match_) = matches.next() {
 			// Extract route decorator arguments
-			let Some(route_args_node) = match_
-				.nodes_for_capture_index(RouteQuery::RouteArgs as _)
-				.next()
-			else {
+			let Some(route_args_node) = match_.nodes_for_capture_index(RouteQuery::RouteArgs as _).next() else {
 				continue;
 			};
 
 			// Extract method name node for location reference
-			let method_name_node = match_
-				.nodes_for_capture_index(RouteQuery::MethodName as _)
-				.next();
+			let method_name_node = match_.nodes_for_capture_index(RouteQuery::MethodName as _).next();
 
 			// Parse route arguments
 			let mut cursor_inner = route_args_node.walk();
@@ -2086,11 +2055,7 @@ impl Backend {
 								}
 
 								// Validate model converters in the path
-								self.validate_model_converters_in_path(
-									diagnostics,
-									&path,
-									range,
-								);
+								self.validate_model_converters_in_path(diagnostics, &path, range);
 							}
 						}
 					}
@@ -2112,7 +2077,10 @@ impl Backend {
 												..Default::default()
 											});
 										} else {
-											seen_routes.insert(path.clone(), rope_conv(path_range.clone().map_unit(ByteOffset), rope));
+											seen_routes.insert(
+												path.clone(),
+												rope_conv(path_range.clone().map_unit(ByteOffset), rope),
+											);
 										}
 
 										// Validate model converters
@@ -2131,10 +2099,7 @@ impl Backend {
 			}
 
 			// Check if URL parameters match method parameters
-			if let Some(method_params_node) = match_
-				.nodes_for_capture_index(RouteQuery::MethodParams as _)
-				.next()
-			{
+			if let Some(method_params_node) = match_.nodes_for_capture_index(RouteQuery::MethodParams as _).next() {
 				// Collect method parameter names (excluding 'self')
 				let mut method_params = std::collections::HashSet::new();
 				let mut params_cursor = method_params_node.walk();
@@ -2145,10 +2110,10 @@ impl Backend {
 							if n != "self" { Some(n.to_string()) } else { None }
 						}
 						"default_parameter" | "typed_parameter" | "typed_default_parameter" => {
-							child.named_child(0).map(|n| {
+							child.python_nth_named_child::<0>().and_then(|n| {
 								let name = &contents[n.byte_range()];
 								if name != "self" { Some(name.to_string()) } else { None }
-							}).flatten()
+							})
 						}
 						"list_splat_pattern" | "dictionary_splat_pattern" => {
 							// *args or **kwargs - these can accept any parameter
@@ -2162,7 +2127,8 @@ impl Backend {
 				}
 
 				// Check if we have *args or **kwargs (which can accept any URL params)
-				let has_varargs = method_params_node.named_children(&mut params_cursor)
+				let has_varargs = method_params_node
+					.named_children(&mut params_cursor)
 					.any(|c| matches!(c.kind(), "list_splat_pattern" | "dictionary_splat_pattern"));
 
 				if !has_varargs {
@@ -2173,7 +2139,7 @@ impl Backend {
 							if path_range.len() >= 2 {
 								let path = &contents[path_range.clone().shrink(1)];
 								let url_params = crate::index::controller::parse_url_params(path);
-								
+
 								for param in url_params {
 									let param_name: &str = param.name.as_ref();
 									if !method_params.contains(param_name) {
@@ -2201,15 +2167,10 @@ impl Backend {
 	}
 
 	/// Validate model converters in a route path.
-	/// 
+	///
 	/// Checks that models referenced in `<model("model.name"):var>` converters exist.
-	fn validate_model_converters_in_path(
-		&self,
-		diagnostics: &mut Vec<Diagnostic>,
-		path: &str,
-		path_range: Range,
-	) {
-		use crate::index::controller::{parse_url_params, RouteConverter};
+	fn validate_model_converters_in_path(&self, diagnostics: &mut Vec<Diagnostic>, path: &str, path_range: Range) {
+		use crate::index::controller::{RouteConverter, parse_url_params};
 
 		let params = parse_url_params(path);
 		for param in params {
@@ -2226,10 +2187,7 @@ impl Backend {
 							diagnostics.push(Diagnostic {
 								range: path_range,
 								severity: Some(DiagnosticSeverity::ERROR),
-								message: format!(
-									"Unknown model '{}' in route converter",
-									model_str
-								),
+								message: format!("Unknown model '{}' in route converter", model_str),
 								..Default::default()
 							});
 						}
@@ -2238,5 +2196,15 @@ impl Backend {
 				_ => {}
 			}
 		}
+	}
+}
+
+/// Whether `node` is a literal that can never be a collection, unwrapping parentheses.
+/// `True`/`False` are left out: Odoo turns `in`/`not in` with a boolean into `=`/`!=`.
+fn is_scalar_literal(node: Node<'_>) -> bool {
+	match node.kind() {
+		"string" | "concatenated_string" | "integer" | "float" | "none" => true,
+		"parenthesized_expression" => node.python_nth_named_child::<0>().is_some_and(is_scalar_literal),
+		_ => false,
 	}
 }

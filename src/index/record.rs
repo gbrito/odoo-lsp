@@ -33,6 +33,16 @@ pub type RecordId = Symbol<Record>;
 pub type RecordPrefixTrie = qp_trie::Trie<ImStr, HashSet<RecordId>>;
 
 impl RecordIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+		self.by_model.clear();
+		self.by_inherit_id.clear();
+		self.views_by_model.clear();
+		if let Ok(mut by_prefix) = self.by_prefix.write() {
+			*by_prefix = Default::default();
+		}
+	}
 	pub fn insert(
 		&self,
 		qualified_id: RecordId,
@@ -97,6 +107,19 @@ impl RecordIndex {
 			.get(model)
 			.into_iter()
 			.flat_map(|ids| self.resolve_references(ids))
+	}
+	/// The model of the view `view`, or of the view it inherits if it does not name one.
+	pub fn view_model_of(&self, mut view: RecordId) -> Option<ModelName> {
+		// bounded, in case views inherit each other in a cycle
+		for _ in 0..16 {
+			let model =
+				(self.views_by_model.iter()).find_map(|entry| entry.value().contains(&view).then(|| *entry.key()));
+			if model.is_some() {
+				return model;
+			}
+			view = self.inner.get(&view)?.inherit_id?;
+		}
+		None
 	}
 	pub fn is_target_view_model_of(&self, view_model: &ModelName, record: &RecordId) -> bool {
 		self.views_by_model
@@ -210,5 +233,23 @@ where
 	fn next(&mut self) -> Option<Self::Item> {
 		let (next, ()) = self.0.next()?;
 		Some(Symbol::from(Spur::try_from_usize(next as _).unwrap()))
+	}
+}
+
+impl<K, T: serde::Serialize> serde::Serialize for SymbolMap<K, T> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		// the encoding needs the length up front, which the iterator cannot promise
+		serializer.collect_seq(self.iter().collect::<Vec<_>>())
+	}
+}
+
+impl<'de, K, T: serde::Deserialize<'de>> serde::Deserialize<'de> for SymbolMap<K, T> {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let entries = <Vec<(Symbol<K>, T)> as serde::Deserialize>::deserialize(deserializer)?;
+		let mut map = Self::default();
+		for (key, value) in entries {
+			map.0.insert(key.into_usize(), value);
+		}
+		Ok(map)
 	}
 }

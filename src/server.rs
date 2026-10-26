@@ -31,31 +31,6 @@ impl Backend {
 		}
 	}
 
-	/// Trigger lazy evaluation of all methods with the given name across all models.
-	/// This is needed for incoming calls because any model could be calling the method.
-	fn ensure_all_methods_evaluated(&self, method_name: &str) {
-		use crate::model::Method;
-
-		let method_sym: crate::index::Symbol<Method> = _I(method_name).into();
-
-		// Iterate through all models and evaluate any method with this name
-		for entry in self.index.models.iter() {
-			let model_key = *entry.key();
-			// Ensure properties are populated. Returns None if model not found, which is ok.
-			let _ = self.index.models.populate_properties(model_key, &[]);
-
-			// Check if this model has the method
-			if let Some(model) = self.index.models.get(&model_key) {
-				if let Some(methods) = &model.methods {
-					if methods.contains_key(&method_sym) {
-						// Returns None if no return type, which is expected.
-						let _ = self.index.eval_method_rtype(method_sym, model_key.into(), None);
-					}
-				}
-			}
-		}
-	}
-
 	/// Trigger lazy evaluation of a function to ensure its calls are collected.
 	fn ensure_function_evaluated(&self, path: &str, name: &str) {
 		use crate::model::Function;
@@ -166,12 +141,10 @@ impl LanguageServer for Backend {
 					work_done_progress_options: Default::default(),
 				}),
 				document_symbol_provider: Some(OneOf::Left(true)),
-				inlay_hint_provider: Some(OneOf::Right(InlayHintServerCapabilities::Options(
-					InlayHintOptions {
-						resolve_provider: Some(false),
-						work_done_progress_options: Default::default(),
-					},
-				))),
+				inlay_hint_provider: Some(OneOf::Right(InlayHintServerCapabilities::Options(InlayHintOptions {
+					resolve_provider: Some(false),
+					work_done_progress_options: Default::default(),
+				}))),
 				semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
 					SemanticTokensOptions {
 						legend: SemanticTokensLegend {
@@ -246,10 +219,17 @@ impl LanguageServer for Backend {
 				method: notification::DidChangeWatchedFiles::METHOD.to_string(),
 				register_options: Some(
 					serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
-						watchers: vec![FileSystemWatcher {
-							glob_pattern: GlobPattern::String("**/.odoo_lsp{,.json}".to_string()),
-							kind: Some(WatchKind::Create | WatchKind::Change),
-						}],
+						watchers: vec![
+							FileSystemWatcher {
+								glob_pattern: GlobPattern::String("**/.odoo_lsp{,.json}".to_string()),
+								kind: Some(WatchKind::Create | WatchKind::Change),
+							},
+							// sources changing behind our back: a branch switch, a pull, an agent
+							FileSystemWatcher {
+								glob_pattern: GlobPattern::String("**/*.{py,xml,js,csv}".to_string()),
+								kind: None,
+							},
+						],
 					})
 					.unwrap(),
 				),
@@ -268,6 +248,8 @@ impl LanguageServer for Backend {
 		// shard read-guard across `add_root().await` deadlocks against a concurrent
 		// `workspaces.insert()` writer (reachable via un-gated `did_change_watched_files`),
 		// especially on low-core runtimes with few worker threads.
+		tokio::spawn(std::sync::Arc::clone(&self.index).run_deferred());
+
 		let workspaces = self.workspaces.iter().map(|ws| ws.key().to_owned()).collect::<Vec<_>>();
 		for ws in workspaces {
 			if let Err(err) = (self.index).add_root(&ws, Some(self.client.clone())).await {
@@ -282,7 +264,7 @@ impl LanguageServer for Backend {
 		// flaky tests and the first completion request yielding nothing (super minor issue).
 		// `block_wait` acquires atomically — a plain `wait().await` + `block()` races
 		// with other concurrent `did_open`s and panics in `block`, killing the service.
-		let _blocker = self.root_setup.acquire(loc!()).await;
+		let blocker = self.root_setup.acquire(loc!()).await;
 
 		let file_path = params.text_document.uri.to_file_path().unwrap();
 		let file_path_str = file_path.to_str().unwrap();
@@ -302,21 +284,29 @@ impl LanguageServer for Backend {
 			}
 		};
 
-		let mut progress = None;
-		let token = ProgressToken::String(format!("odoo_lsp_open:{file_path_str}"));
-		if self.capabilities.can_create_wdp.load(Relaxed)
-			&& self
-				.client
-				.send_request::<WorkDoneProgressCreate>(WorkDoneProgressCreateParams { token: token.clone() })
-				.await
-				.is_ok()
-		{
-			progress = Some(
-				self.client
-					.progress(token, format!("Opening {file_path_str}"))
-					.begin()
-					.await,
-			);
+		// Reported from a task of its own: the client answers on the same input as the messages
+		// queued behind this one, which are not read while the few handlers allowed to run at
+		// once wait. An agent opening hundreds of files used to stall here, under `root_setup`,
+		// until the request timeout dropped the `did_open`.
+		let progress = self.capabilities.can_create_wdp.load(Relaxed).then(|| {
+			let client = self.client.clone();
+			let token = ProgressToken::String(format!("odoo_lsp_open:{file_path_str}"));
+			let title = format!("Opening {file_path_str}");
+			tokio::spawn(async move {
+				let params = WorkDoneProgressCreateParams { token: token.clone() };
+				client.send_request::<WorkDoneProgressCreate>(params).await.ok()?;
+				Some(client.progress(token, title).begin().await)
+			})
+		});
+
+		// A file from another copy of a module we know (a git worktree next to the main checkout,
+		// say): follow it, the user is evidently working there now.
+		if self.index.prefer_checkout_of(&file_path) {
+			self.rebuild_index().await;
+		}
+
+		if matches!(language, Language::Javascript | Language::Xml) {
+			self.index.ensure_js().await;
 		}
 
 		let rope = Rope::from_str(&params.text_document.text);
@@ -327,20 +317,33 @@ impl LanguageServer for Backend {
 
 		self.index.add_root_for_file(&file_path).await;
 
+		let uri = params.text_document.uri;
+		let version = params.text_document.version;
 		_ = self
 			.on_change(backend::TextDocumentItem {
-				uri: params.text_document.uri,
+				uri: uri.clone(),
 				text: Text::Full(params.text_document.text),
-				version: params.text_document.version,
+				version,
 				language: Some(language),
 				old_rope: None,
 				open: true,
+				diagnose: false,
 			})
 			.await
 			.inspect_err(|err| warn!("{err}"));
 
+		// Every request waits for `root_setup`: diagnostics, the slow part, are done without it,
+		// and are not part of opening either.
+		drop(blocker);
 		if let Some(progress) = progress {
-			tokio::spawn(progress.finish());
+			tokio::spawn(async move {
+				if let Ok(Some(progress)) = progress.await {
+					progress.finish().await;
+				}
+			});
+		}
+		if self.eager_diagnostics(true, &rope) {
+			self.push_diagnostics(uri, version).await;
 		}
 	}
 	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
@@ -358,6 +361,7 @@ impl LanguageServer for Backend {
 					language: None,
 					old_rope: None,
 					open: false,
+					diagnose: true,
 				})
 				.await
 				.inspect_err(|err| warn!("{err}"));
@@ -372,7 +376,12 @@ impl LanguageServer for Backend {
 				.documents
 				.get_mut_blocking(params.text_document.uri.path().as_str(), loc!())
 				.await
-				.unwrap_or_else(|| panic!("{}", format_loc!("Did not build a document for {}", params.text_document.uri.as_str())));
+				.unwrap_or_else(|| {
+					panic!(
+						"{}",
+						format_loc!("Did not build a document for {}", params.text_document.uri.as_str())
+					)
+				});
 			old_rope = document.rope.clone();
 			// Update the rope
 			// TODO: Refactor into method
@@ -382,7 +391,9 @@ impl LanguageServer for Backend {
 				if change.range.is_none() && change.range_length.is_none() {
 					document.rope = ropey::Rope::from_str(&change.text);
 				} else {
-					let range = change.range.unwrap_or_else(|| panic!("{}", format_loc!("LSP change event must have a range")));
+					let range = change
+						.range
+						.unwrap_or_else(|| panic!("{}", format_loc!("LSP change event must have a range")));
 					let range: CharRange = rope_conv(range, document.rope.slice(..));
 					let rope = &mut document.rope;
 					rope.remove(range.erase());
@@ -400,6 +411,7 @@ impl LanguageServer for Backend {
 				language: None,
 				old_rope: Some(old_rope),
 				open: false,
+				diagnose: true,
 			})
 			.await
 			.inspect_err(|err| warn!("{err}"));
@@ -434,8 +446,10 @@ impl LanguageServer for Backend {
 			"py" => self.python_jump_def(params, rope),
 			"js" => self.js_jump_def(params, rope),
 			"csv" => {
-				return self.csv_goto_definition(params, rope)
-					.map_err(|err| { error!("Error retrieving definition:\n{err}"); tower_lsp_server::jsonrpc::Error::internal_error() });
+				return self.csv_goto_definition(params, rope).map_err(|err| {
+					error!("Error retrieving definition:\n{err}");
+					tower_lsp_server::jsonrpc::Error::internal_error()
+				});
 			}
 			_ => {
 				debug!("(goto_definition) unsupported: {}", uri.path().as_str());
@@ -463,12 +477,13 @@ impl LanguageServer for Backend {
 
 		await_did_open_document!(self, path);
 
-		let Some(document) = self.documents.get(path) else {
+		// The document must be released: finding uses reads the other open documents.
+		let Some(rope) = self.documents.get(path).map(|document| document.rope.clone()) else {
 			debug!("Bug: did not build a document for {}", uri.path().as_str());
 			return Ok(None);
 		};
 
-		let rope = document.rope.slice(..);
+		let rope = rope.slice(..);
 		let refs = match ext {
 			"py" => self.python_references(params, rope),
 			"xml" => self.xml_references(params, rope),
@@ -479,10 +494,7 @@ impl LanguageServer for Backend {
 		Ok(refs.inspect_err(|err| warn!("{err}")).ok().flatten())
 	}
 	#[instrument(skip_all, ret, fields(path))]
-	async fn prepare_rename(
-		&self,
-		params: TextDocumentPositionParams,
-	) -> Result<Option<PrepareRenameResponse>> {
+	async fn prepare_rename(&self, params: TextDocumentPositionParams) -> Result<Option<PrepareRenameResponse>> {
 		self.root_setup.wait(loc!()).await;
 
 		let uri = &params.text_document.uri;
@@ -653,10 +665,9 @@ impl LanguageServer for Backend {
 					self.index.load_modules_dependent_on(module_key).await;
 				}
 			}
-			
-			// Trigger lazy evaluation of ALL methods with this name across all models
-			// This is necessary because any model could be calling this method
-			self.ensure_all_methods_evaluated(method);
+
+			// The call graph only knows the calls in methods evaluated so far; find them like references.
+			return Ok(self.method_incoming_calls(model, method));
 		} else if let crate::call_graph::CallableId::Function { path, name } = &call_data.callable {
 			// Trigger lazy evaluation for the function
 			self.ensure_function_evaluated(path, name);
@@ -670,10 +681,8 @@ impl LanguageServer for Backend {
 		}
 
 		// Group call sites by caller
-		let mut calls_by_caller: std::collections::HashMap<
-			Option<crate::call_graph::CallableId>,
-			Vec<Range>,
-		> = std::collections::HashMap::new();
+		let mut calls_by_caller: std::collections::HashMap<Option<crate::call_graph::CallableId>, Vec<Range>> =
+			std::collections::HashMap::new();
 
 		for site in call_sites {
 			calls_by_caller
@@ -737,16 +746,11 @@ impl LanguageServer for Backend {
 		}
 
 		// Group by callee
-		let mut calls_by_callee: std::collections::HashMap<
-			crate::call_graph::CallableId,
-			Vec<Range>,
-		> = std::collections::HashMap::new();
+		let mut calls_by_callee: std::collections::HashMap<crate::call_graph::CallableId, Vec<Range>> =
+			std::collections::HashMap::new();
 
 		for (callee, loc) in callees {
-			calls_by_callee
-				.entry(callee)
-				.or_default()
-				.push(loc.range);
+			calls_by_callee.entry(callee).or_default().push(loc.range);
 		}
 
 		// Build CallHierarchyOutgoingCall items
@@ -998,6 +1002,23 @@ impl LanguageServer for Backend {
 	/// For VSCode and capable LSP clients, these events represent changes mostly to configuration files.
 	#[instrument(skip(self))]
 	async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+		let stale = params.changes.iter().any(|FileEvent { uri, .. }| {
+			// the editor reports changes to open documents itself
+			!self.documents.contains_key(uri.path().as_str())
+				&& uri
+					.to_file_path()
+					.is_some_and(|path| self.index.is_indexed_source(&path))
+		});
+		if stale {
+			// A checkout touches hundreds of files, reported in several batches: only the last
+			// notification of a burst gets to rebuild.
+			let request = self.index.refresh_requests.fetch_add(1, Relaxed) + 1;
+			tokio::time::sleep(core::time::Duration::from_millis(300)).await;
+			if self.index.refresh_requests.load(Relaxed) == request {
+				self.refresh_index().await;
+			}
+		}
+
 		for FileEvent { uri, .. } in params.changes {
 			let Some(file_path) = uri.to_file_path() else { continue };
 			let Some(".odoo_lsp") = file_path.file_stem().and_then(|ostr| ostr.to_str()) else {
@@ -1109,19 +1130,9 @@ impl LanguageServer for Backend {
 
 		let mut diagnostics = vec![];
 		let split_path = path.rsplit_once('.');
-		if let Some((_, "py")) = split_path
-			&& let Some(mut document) = self.documents.get_mut_blocking(path, loc!()).await
-		{
-			let damage_zone = document.damage_zone.take();
-			let rope = document.rope.clone();
+		if let Some((_, "py")) = split_path {
 			let file_path = params.text_document.uri.to_file_path().unwrap();
-			self.diagnose_python(
-				file_path.to_str().unwrap(),
-				rope.slice(..),
-				damage_zone,
-				&mut document.diagnostics_cache,
-			);
-			diagnostics.clone_from(&document.diagnostics_cache);
+			diagnostics = (self.diagnose_python_document(path, &file_path).await).unwrap_or_default();
 		} else if let Some((_, "csv")) = split_path
 			&& let Some(document) = self.documents.get(path)
 		{
@@ -1235,10 +1246,7 @@ impl LanguageServer for Backend {
 		Ok(None)
 	}
 	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
-	async fn document_symbol(
-		&self,
-		params: DocumentSymbolParams,
-	) -> Result<Option<DocumentSymbolResponse>> {
+	async fn document_symbol(&self, params: DocumentSymbolParams) -> Result<Option<DocumentSymbolResponse>> {
 		self.root_setup.wait(loc!()).await;
 
 		let uri = &params.text_document.uri;
@@ -1304,10 +1312,7 @@ impl LanguageServer for Backend {
 		}
 	}
 	#[instrument(skip_all, ret, fields(uri = params.text_document.uri.as_str()))]
-	async fn semantic_tokens_full(
-		&self,
-		params: SemanticTokensParams,
-	) -> Result<Option<SemanticTokensResult>> {
+	async fn semantic_tokens_full(&self, params: SemanticTokensParams) -> Result<Option<SemanticTokensResult>> {
 		self.root_setup.wait(loc!()).await;
 
 		let uri = &params.text_document.uri;

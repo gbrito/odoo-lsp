@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -15,9 +16,9 @@ use crate::prelude::*;
 
 use crate::analyze::{Scope, Type, normalize, type_cache};
 use crate::component::{ComponentTemplate, PropType};
-use crate::index::Index;
+use crate::index::{Index, ModuleName};
 use crate::model::{Field, FieldKind, ModelName, PropertyKind};
-use crate::python::PyCompletions;
+use crate::python::{PropertyUse, PyCompletions};
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
 use crate::{ImStr, errloc, format_loc, some, utils::*};
@@ -154,6 +155,10 @@ impl Backend {
 		rope: RopeSlice<'_>,
 		did_save: bool,
 	) -> anyhow::Result<()> {
+		// another copy of this module is the one in use: keep this one out of the index
+		if uri.to_file_path().is_some_and(|path| self.index.is_shadowed(&path)) {
+			return Ok(());
+		}
 		let text = match text {
 			Text::Full(full) => Cow::Borrowed(full.as_str()),
 			// Assume rope is up to date
@@ -514,19 +519,117 @@ impl Backend {
 		}
 		Ok(false)
 	}
+	/// Uses of the field or method `prop` of one of `family` in an XML file: `<field name>` in
+	/// records and view archs and `<button name>`, resolved like go-to-definition.
+	pub(crate) fn xml_property_uses_in(
+		&self,
+		file: &Path,
+		contents: &str,
+		family: &HashSet<ModelName>,
+		prop: &str,
+	) -> Vec<PropertyUse> {
+		let Some(uri) = Uri::from_file_path(file) else {
+			return vec![];
+		};
+		let current_module = self.index.find_module_of(file);
+		let rope = Rope::from_str(contents);
+		let mut uses = vec![];
+		for record in record_spans(contents) {
+			let text = &contents[record.clone()];
+			let quoted = |&(start, _): &(usize, &str)| {
+				matches!(text[..start].chars().next_back(), Some('"' | '\''))
+					&& matches!(text[start + prop.len()..].chars().next(), Some('"' | '\''))
+			};
+			let candidates = text.match_indices(prop).filter(quoted).collect::<Vec<_>>();
+			if candidates.is_empty() {
+				continue;
+			}
+			let slice = Rope::from_str(text);
+			for (start, _) in candidates {
+				let mut reader = Tokenizer::from(text);
+				let Ok(refs) = self.index.gather_refs(ByteOffset(start), &mut reader, slice.slice(..)) else {
+					continue;
+				};
+				let (Some((name, _)), Some(RefKind::PropertyName(access) | RefKind::MethodName(access))) =
+					(refs.ref_at_cursor.clone(), &refs.ref_kind)
+				else {
+					continue;
+				};
+				if name != prop {
+					continue;
+				}
+				let model_filter = self.xml_model_filter(&refs, current_module);
+				let Some((needle, model)) = self.xml_property_target(name, access, model_filter.as_deref()) else {
+					continue;
+				};
+				if needle == prop && family.contains(&ModelName::from(model)) {
+					let start = record.start + start;
+					uses.push(PropertyUse {
+						location: Location {
+							uri: uri.clone(),
+							range: rope_conv((start..start + prop.len()).map_unit(ByteOffset), rope.slice(..)),
+						},
+						caller: None,
+					});
+				}
+			}
+		}
+		uses
+	}
+	/// The models the reference gathered in `refs` resolves against. Fields in the arch of a view
+	/// inheriting another one without `<field name="model">` belong to the model of the view
+	/// it inherits.
+	fn xml_model_filter(&self, refs: &XmlRefs, current_module: Option<ModuleName>) -> Option<Vec<ImStr>> {
+		if let Some(inherit_view) = refs.inherit_view {
+			let qualified = match (inherit_view.contains('.'), current_module) {
+				(true, _) => Cow::from(inherit_view),
+				(false, Some(module)) => Cow::from(format!("{}.{inherit_view}", _R(module))),
+				(false, None) => return refs.model_filter.clone(),
+			};
+			if let Some(view) = _G(qualified)
+				&& let Some(model) = self.index.records.view_model_of(view.into())
+			{
+				return Some(vec![ImStr::from(_R(model))]);
+			}
+		}
+		refs.model_filter.clone()
+	}
+	/// The name and model of the field or method a `<field name>` (or `<button name>`) refers to,
+	/// `access` being the relational fields it is nested in.
+	pub(crate) fn xml_property_target(
+		&self,
+		needle: &str,
+		access: &[(usize, &str)],
+		model_filter: Option<&[ImStr]>,
+	) -> Option<(String, Spur)> {
+		// For property/method access, we expect a single model
+		let mut model = _I(model_filter?.first()?);
+		if access.is_empty() {
+			return Some((needle.to_string(), model));
+		}
+		let mapped = format!(
+			"{}.{needle}",
+			access.iter().map(|(_, prop)| *prop).collect::<Vec<_>>().join(".")
+		);
+		let mut needle = mapped.as_str();
+		self.index.models.resolve_mapped(&mut model, &mut needle, None).ok()?;
+		Some((needle.to_string(), model))
+	}
 	pub fn xml_jump_def(&self, params: GotoDefinitionParams, rope: RopeSlice<'_>) -> anyhow::Result<Option<Location>> {
 		let position = params.text_document_position_params.position;
 		let uri = &params.text_document_position_params.text_document.uri;
 		let (slice, cursor_by_char, _) = self.record_slice(rope, uri, position)?;
 		let slice_str = Cow::from(slice);
 		let mut reader = Tokenizer::from(slice_str.as_ref());
+		let refs = self.index.gather_refs(cursor_by_char, &mut reader, slice)?;
+		let current_module = uri.to_file_path().and_then(|path| self.index.find_module_of(&path));
+		let model_filter = self.xml_model_filter(&refs, current_module);
 		let XmlRefs {
 			ref_at_cursor,
 			ref_kind,
-			model_filter,
 			scope,
-			arch_model: _,
-		} = self.index.gather_refs(cursor_by_char, &mut reader, slice)?;
+			..
+		} = refs;
 
 		let Some((mut needle, _)) = ref_at_cursor else {
 			return Ok(None);
@@ -535,20 +638,8 @@ impl Backend {
 			Some(RefKind::Ref(_)) => self.index.jump_def_xml_id(needle, uri),
 			Some(RefKind::Model) => self.index.jump_def_model(needle),
 			Some(RefKind::PropertyName(access)) | Some(RefKind::MethodName(access)) => {
-				let model_filters = some!(model_filter);
-				// For property/method access, we expect a single model
-				let mut model_filter = some!(model_filters.first()).clone();
-				let mapped = format!(
-					"{}.{needle}",
-					access.iter().map(|(_, prop)| *prop).collect::<Vec<_>>().join(".")
-				);
-				if !access.is_empty() {
-					needle = mapped.as_str();
-					let mut model = _I(&model_filter);
-					some!(self.index.models.resolve_mapped(&mut model, &mut needle, None).ok());
-					model_filter = ImStr::from(_R(model));
-				}
-				self.index.jump_def_property_name(needle, &model_filter)
+				let (needle, model) = some!(self.xml_property_target(needle, &access, model_filter.as_deref()));
+				self.index.jump_def_property_name(&needle, _R(model))
 			}
 			Some(RefKind::TInherit) | Some(RefKind::TName) | Some(RefKind::TCall) => {
 				self.index.jump_def_template_name(needle)
@@ -616,26 +707,30 @@ impl Backend {
 		let (slice, cursor_by_char, _) = self.record_slice(rope, uri, position)?;
 		let slice_str = Cow::from(slice);
 		let mut reader = Tokenizer::from(slice_str.as_ref());
+		let refs = self.index.gather_refs(cursor_by_char, &mut reader, slice)?;
+		let current_module = self.index.find_module_of(&path);
+		let model_filter = self.xml_model_filter(&refs, current_module);
 		let XmlRefs {
 			ref_at_cursor: cursor_value,
 			ref_kind,
 			..
-		} = self.index.gather_refs(cursor_by_char, &mut reader, slice)?;
+		} = refs;
 
 		let (cursor_value, _) = some!(cursor_value);
-		let current_module = self.index.find_module_of(&path);
 		match ref_kind {
+			Some(RefKind::PropertyName(access)) | Some(RefKind::MethodName(access)) => {
+				let (prop, model) = some!(self.xml_property_target(cursor_value, &access, model_filter.as_deref()));
+				self.property_references(&path, _R(model), &prop)
+			}
 			Some(RefKind::Model) => {
 				let model = some!(_G(cursor_value));
 				self.model_references(&path, &model.into())
 			}
-			Some(RefKind::Ref(_)) | Some(RefKind::Id) => self.record_references(&path, cursor_value, current_module),
+			Some(RefKind::Ref(_)) | Some(RefKind::Id) => self.xml_id_references(&path, cursor_value, current_module),
 			Some(RefKind::TInherit) | Some(RefKind::TCall) => self.index.template_references(cursor_value, true),
 			Some(RefKind::TName) => self.index.template_references(cursor_value, false),
 			Some(RefKind::ConfigParameterKey) => self.index.config_parameter_references(cursor_value),
 			Some(RefKind::PyExpr(_))
-			| Some(RefKind::PropertyName(_))
-			| Some(RefKind::MethodName(_))
 			| Some(RefKind::PropOf(..))
 			| Some(RefKind::Component)
 			| Some(RefKind::Widget)
@@ -697,9 +792,10 @@ impl Backend {
 					lsp_range,
 				)))
 			}
-			Some(RefKind::TName) | Some(RefKind::TInherit) | Some(RefKind::TCall) => {
-				Ok(Some((RenameableSymbol::TemplateName(cursor_value.to_string()), lsp_range)))
-			}
+			Some(RefKind::TName) | Some(RefKind::TInherit) | Some(RefKind::TCall) => Ok(Some((
+				RenameableSymbol::TemplateName(cursor_value.to_string()),
+				lsp_range,
+			))),
 			// These symbol types are not yet supported for rename
 			Some(RefKind::PyExpr(_))
 			| Some(RefKind::PropertyName(_))
@@ -726,6 +822,7 @@ impl Backend {
 			model_filter,
 			scope,
 			arch_model: _,
+			inherit_view: _,
 		} = self.index.gather_refs(offset_at_cursor, &mut reader, slice)?;
 
 		let Some((mut needle, ref_range)) = ref_at_cursor else {
@@ -909,18 +1006,14 @@ impl Backend {
 
 	/// Extract document symbols from XML files.
 	/// Returns records and templates as symbols.
-	pub fn xml_document_symbols(
-		&self,
-		_uri: &Uri,
-		rope: RopeSlice<'_>,
-	) -> anyhow::Result<Option<Vec<DocumentSymbol>>> {
+	pub fn xml_document_symbols(&self, _uri: &Uri, rope: RopeSlice<'_>) -> anyhow::Result<Option<Vec<DocumentSymbol>>> {
 		let contents = Cow::from(rope);
 		let mut symbols = Vec::new();
 
-		let mut reader = Tokenizer::from(contents.as_ref());
+		let reader = Tokenizer::from(contents.as_ref());
 		let mut current_record: Option<(String, Range, Range)> = None; // (id, full_range_start, selection_range)
 
-		while let Some(token) = reader.next() {
+		for token in reader {
 			let token = match token {
 				Ok(t) => t,
 				Err(_) => continue,
@@ -957,52 +1050,51 @@ impl Backend {
 				Token::ElementEnd { end, span } => {
 					if let ElementEnd::Close(_, local) = end {
 						let tag_name = local.as_str();
-						if matches!(tag_name, "record" | "template" | "menuitem") {
-							if let Some((id, mut range, selection_range)) = current_record.take() {
-								if !id.is_empty() {
-									let end_pos: Position = rope_conv(ByteOffset(span.end()), rope);
-									range.end = end_pos;
+						if matches!(tag_name, "record" | "template" | "menuitem")
+							&& let Some((id, mut range, selection_range)) = current_record.take()
+							&& !id.is_empty()
+						{
+							let end_pos: Position = rope_conv(ByteOffset(span.end()), rope);
+							range.end = end_pos;
 
-									let kind = match tag_name {
-										"record" => SymbolKind::STRUCT,
-										"template" => SymbolKind::FUNCTION,
-										"menuitem" => SymbolKind::ENUM,
-										_ => SymbolKind::VARIABLE,
-									};
+							let kind = match tag_name {
+								"record" => SymbolKind::STRUCT,
+								"template" => SymbolKind::FUNCTION,
+								"menuitem" => SymbolKind::ENUM,
+								_ => SymbolKind::VARIABLE,
+							};
 
-									#[allow(deprecated)]
-									symbols.push(DocumentSymbol {
-										name: id,
-										detail: Some(tag_name.to_string()),
-										kind,
-										tags: None,
-										deprecated: None,
-										range,
-										selection_range,
-										children: None,
-									});
-								}
-							}
+							#[allow(deprecated)]
+							symbols.push(DocumentSymbol {
+								name: id,
+								detail: Some(tag_name.to_string()),
+								kind,
+								tags: None,
+								deprecated: None,
+								range,
+								selection_range,
+								children: None,
+							});
 						}
 					} else if let ElementEnd::Empty = end {
 						// Self-closing tag like <record ... />
-						if let Some((id, mut range, selection_range)) = current_record.take() {
-							if !id.is_empty() {
-								let end_pos: Position = rope_conv(ByteOffset(span.end()), rope);
-								range.end = end_pos;
+						if let Some((id, mut range, selection_range)) = current_record.take()
+							&& !id.is_empty()
+						{
+							let end_pos: Position = rope_conv(ByteOffset(span.end()), rope);
+							range.end = end_pos;
 
-								#[allow(deprecated)]
-								symbols.push(DocumentSymbol {
-									name: id,
-									detail: None,
-									kind: SymbolKind::STRUCT,
-									tags: None,
-									deprecated: None,
-									range,
-									selection_range,
-									children: None,
-								});
-							}
+							#[allow(deprecated)]
+							symbols.push(DocumentSymbol {
+								name: id,
+								detail: None,
+								kind: SymbolKind::STRUCT,
+								tags: None,
+								deprecated: None,
+								range,
+								selection_range,
+								children: None,
+							});
 						}
 					}
 				}
@@ -1034,13 +1126,8 @@ impl Backend {
 		let diagnostics_config = self.get_diagnostics_config();
 
 		// Perform structural validation using roxmltree
-		let mut diagnostics = validation::validate_xml_document(
-			self,
-			contents,
-			rope,
-			current_module,
-			&diagnostics_config,
-		);
+		let mut diagnostics =
+			validation::validate_xml_document(self, contents, rope, current_module, &diagnostics_config);
 
 		// Also perform streaming validation for additional checks
 		// (groups attributes and ir.rule model_id references)
@@ -1072,13 +1159,13 @@ impl Backend {
 	) {
 		use crate::index::_G;
 
-		let mut reader = Tokenizer::from(contents);
+		let reader = Tokenizer::from(contents);
 
 		// Track context while parsing
 		let mut record_model: Option<&str> = None;
 		let mut in_field_model_id = false;
 
-		while let Some(token) = reader.next() {
+		for token in reader {
 			let token = match token {
 				Ok(t) => t,
 				Err(_) => continue,
@@ -1124,12 +1211,17 @@ impl Backend {
 								};
 
 								// Check if the record exists
-								if _G(&qualified).is_none() || !self.index.records.contains_key(&_G(&qualified).unwrap()) {
+								if _G(&qualified).is_none()
+									|| !self.index.records.contains_key(&_G(&qualified).unwrap())
+								{
 									diagnostics.push(Diagnostic {
 										range: rope_conv(value.range().map_unit(ByteOffset), rope),
 										severity: Some(DiagnosticSeverity::WARNING),
 										source: Some("odoo-lsp".to_string()),
-										message: format!("Model reference '{}' not found. Expected an ir.model record.", qualified),
+										message: format!(
+											"Model reference '{}' not found. Expected an ir.model record.",
+											qualified
+										),
 										..Default::default()
 									});
 								}
@@ -1148,11 +1240,10 @@ impl Backend {
 						_ => {}
 					}
 				}
-				Token::ElementEnd { end, .. } => {
-					if let ElementEnd::Close(..) | ElementEnd::Empty = end {
-						in_field_model_id = false;
-					}
-				}
+				Token::ElementEnd {
+					end: ElementEnd::Close(..) | ElementEnd::Empty,
+					..
+				} => in_field_model_id = false,
 				_ => {}
 			}
 		}
@@ -1234,7 +1325,7 @@ impl Backend {
 		let ByteOffset(range_end) = rope_conv(range.end, rope);
 
 		let mut hints = Vec::new();
-		let mut reader = Tokenizer::from(contents.as_ref());
+		let reader = Tokenizer::from(contents.as_ref());
 
 		// Track context while parsing
 		let mut record_model: Option<ImStr> = None; // model from <record model="...">
@@ -1244,7 +1335,7 @@ impl Backend {
 		let mut arch_depth = 0u32;
 		let mut depth = 0u32;
 
-		while let Some(token) = reader.next() {
+		for token in reader {
 			let token = match token {
 				Ok(t) => t,
 				Err(_) => continue,
@@ -1288,19 +1379,23 @@ impl Backend {
 						// ref="record_id" - show the model of the referenced record
 						"ref" => {
 							// Skip if outside visible range
-							if attr_end >= range_start && attr_start <= range_end {
-								if let Some(hint) = self.hint_for_record_ref(attr_value, current_module, value.end(), rope) {
-									hints.push(hint);
-								}
+							if attr_end >= range_start
+								&& attr_start <= range_end
+								&& let Some(hint) =
+									self.hint_for_record_ref(attr_value, current_module, value.end(), rope)
+							{
+								hints.push(hint);
 							}
 						}
 						// inherit_id="view_id" - show info about inherited view
 						"inherit_id" => {
 							// Skip if outside visible range
-							if attr_end >= range_start && attr_start <= range_end {
-								if let Some(hint) = self.hint_for_record_ref(attr_value, current_module, value.end(), rope) {
-									hints.push(hint);
-								}
+							if attr_end >= range_start
+								&& attr_start <= range_end
+								&& let Some(hint) =
+									self.hint_for_record_ref(attr_value, current_module, value.end(), rope)
+							{
+								hints.push(hint);
 							}
 						}
 						// <field name="field_name"/> inside arch - show field type
@@ -1309,10 +1404,11 @@ impl Backend {
 							let model = arch_model.as_ref().or(record_model.as_ref());
 							if let Some(model) = model {
 								// Skip if outside visible range
-								if attr_end >= range_start && attr_start <= range_end {
-									if let Some(hint) = self.hint_for_field_name(attr_value, model, value.end(), rope) {
-										hints.push(hint);
-									}
+								if attr_end >= range_start
+									&& attr_start <= range_end && let Some(hint) =
+									self.hint_for_field_name(attr_value, model, value.end(), rope)
+								{
+									hints.push(hint);
 								}
 							}
 						}
@@ -1323,23 +1419,20 @@ impl Backend {
 					expect_model_text = false;
 					arch_model = Some(ImStr::from(text.as_str()));
 				}
-				Token::ElementEnd { end, .. } => {
-					if let ElementEnd::Close(..) | ElementEnd::Empty = end {
-						if in_arch && depth == arch_depth {
-							in_arch = false;
-						}
-						depth = depth.saturating_sub(1);
+				Token::ElementEnd {
+					end: ElementEnd::Close(..) | ElementEnd::Empty,
+					..
+				} => {
+					if in_arch && depth == arch_depth {
+						in_arch = false;
 					}
+					depth = depth.saturating_sub(1);
 				}
 				_ => {}
 			}
 		}
 
-		if hints.is_empty() {
-			Ok(None)
-		} else {
-			Ok(Some(hints))
-		}
+		if hints.is_empty() { Ok(None) } else { Ok(Some(hints)) }
 	}
 
 	/// Create an inlay hint for a record reference (ref="..." or inherit_id="...")
@@ -1506,6 +1599,7 @@ impl Index {
 			model_filter,
 			scope,
 			arch_model,
+			inherit_view: _,
 		} = self.gather_refs(offset_at_cursor, reader, rope)?;
 		let (Some((value, value_range)), Some(record_field)) = (ref_at_cursor, ref_kind) else {
 			return Ok(None);
@@ -1691,6 +1785,9 @@ impl Index {
 		let offset_at_cursor = offset_at_cursor.0;
 
 		let mut arch_model = None;
+		// <field name="inherit_id" ref=".."/>
+		let mut inherit_view = None;
+		let mut field_name = None;
 		// <field name="arch">..</field>
 		let mut arch_mode = false;
 		let mut arch_depth = 0;
@@ -1729,7 +1826,10 @@ impl Index {
 					field_has_position = false;
 					depth += 1;
 					match local.as_str() {
-						"field" => tag = Some(Tag::Field),
+						"field" => {
+							tag = Some(Tag::Field);
+							field_name = None;
+						}
 						"button" => {
 							tag = Some(Tag::Button);
 							button_type = None;
@@ -1757,6 +1857,9 @@ impl Index {
 				// <field name=.. ref=.. />
 				Ok(Token::Attribute { local, value, .. }) if matches!(tag, Some(Tag::Field)) => {
 					let value_in_range = value.range().contains_end(offset_at_cursor);
+					if local.as_str() == "name" {
+						field_name = Some(value.as_str());
+					}
 					match local.as_str() {
 						"ref" if value_in_range => {
 							ref_at_cursor = Some((value.as_str(), value.range()));
@@ -1764,6 +1867,9 @@ impl Index {
 						"ref" if expect_model_id_ref => {
 							expect_model_id_ref = false;
 							server_action_model = Some(value);
+						}
+						"ref" if !arch_mode && field_name == Some("inherit_id") => {
+							inherit_view = Some(value.as_str());
 						}
 						"name" if value_in_range => {
 							ref_at_cursor = Some((value.as_str(), value.range()));
@@ -1835,11 +1941,13 @@ impl Index {
 							ref_at_cursor = Some((value.as_str(), value.range()));
 							ref_kind = Some(RefKind::PyExpr(offset_at_cursor.saturating_sub(value.start())));
 						}
-						// Modifier attributes (invisible, readonly, required, column_invisible) 
+						// Modifier attributes (invisible, readonly, required, column_invisible)
 						// can contain domain expressions or simple Python boolean expressions
-						attr if value_in_range 
-							&& arch_depth > 0 
-							&& matches!(attr, "invisible" | "readonly" | "required" | "column_invisible") =>
+						attr if value_in_range
+							&& arch_depth > 0 && matches!(
+							attr,
+							"invisible" | "readonly" | "required" | "column_invisible"
+						) =>
 						{
 							ref_at_cursor = Some((value.as_str(), value.range()));
 							ref_kind = Some(RefKind::PyExpr(offset_at_cursor.saturating_sub(value.start())));
@@ -2175,6 +2283,7 @@ impl Index {
 			ref_kind,
 			model_filter,
 			scope,
+			inherit_view: inherit_view.filter(|_| arch_mode && arch_model.is_none()),
 			arch_model: arch_model.map(|arch_model| ImStr::from(arch_model.as_str())),
 		})
 	}
@@ -2366,6 +2475,8 @@ struct XmlRefs<'a> {
 	scope: Scope,
 	/// in the context of an ir.ui.view record, this is the target model
 	arch_model: Option<ImStr>,
+	/// in the arch of a view without a target model, the view it inherits
+	inherit_view: Option<&'a str>,
 }
 
 #[inline]
@@ -2481,4 +2592,29 @@ impl AttrPair<'_> {
 		self.lhs_val = None;
 		self.rhs_val = None;
 	}
+}
+
+/// The byte ranges of the `<record>` elements of an XML file.
+fn record_spans(contents: &str) -> Vec<core::ops::Range<usize>> {
+	let mut spans = vec![];
+	let mut rest = 0;
+	while let Some(found) = contents[rest..].find("<record") {
+		let start = rest + found;
+		let after = start + "<record".len();
+		if !contents[after..].starts_with(|c: char| c.is_ascii_whitespace()) {
+			rest = after;
+			continue;
+		}
+		let close = contents[after..]
+			.find("</record>")
+			.map(|end| after + end + "</record>".len());
+		let next = contents[after..].find("<record").map(|next| after + next);
+		let end = match (close, next) {
+			(Some(close), Some(next)) => close.min(next),
+			(close, next) => close.or(next).unwrap_or(contents.len()),
+		};
+		spans.push(start..end);
+		rest = end;
+	}
+	spans
 }

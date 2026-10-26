@@ -244,121 +244,137 @@ impl XmlDiagnosticCode {
 	pub fn message(&self) -> &'static str {
 		use XmlDiagnosticCode::*;
 		match self {
-            // Root/Container
-            InvalidRootElement => "Invalid root element; expected 'odoo', 'openerp', or 'data'",
-            InvalidRootChild => "Invalid child element in data container",
-            DeprecatedOpenerp => "'openerp' root element is deprecated; use 'odoo' instead",
-            InvalidNoupdate => "Invalid 'noupdate' attribute value; expected '0', '1', 'true', or 'false'",
-            InvalidRootAttribute => "Invalid attribute on data container",
+			// Root/Container
+			InvalidRootElement => "Invalid root element; expected 'odoo', 'openerp', or 'data'",
+			InvalidRootChild => "Invalid child element in data container",
+			DeprecatedOpenerp => "'openerp' root element is deprecated; use 'odoo' instead",
+			InvalidNoupdate => "Invalid 'noupdate' attribute value; expected '0', '1', 'true', or 'false'",
+			InvalidRootAttribute => "Invalid attribute on data container",
 
-            // Record
-            RecordMissingId => "Record element missing required 'id' attribute",
-            RecordMissingModel => "Record element missing required 'model' attribute",
-            RecordInvalidAttribute => "Record element has invalid attribute",
-            RecordInvalidChild => "Record element has invalid child; expected 'field'",
-            RecordModelNotFound => "Model not found",
+			// Record
+			RecordMissingId => "Record element missing required 'id' attribute",
+			RecordMissingModel => "Record element missing required 'model' attribute",
+			RecordInvalidAttribute => "Record element has invalid attribute",
+			RecordInvalidChild => "Record element has invalid child; expected 'field'",
+			RecordModelNotFound => "Model not found",
 
-            // Field
-            FieldMissingName => "Field element missing required 'name' attribute",
-            FieldInvalidAttribute => "Field element has invalid attribute",
-            FieldRefAndEval => "Field cannot have both 'ref' and 'eval' attributes",
-            FieldRefAndSearch => "Field cannot have both 'ref' and 'search' attributes",
-            FieldEvalAndSearch => "Field cannot have both 'eval' and 'search' attributes",
-            FieldRefNotFound => "Referenced record not found",
-            FieldBase64MissingFile => "Field with type='base64' requires 'file' attribute",
-            FieldInvalidType => "Invalid field 'type' value; expected 'base64', 'char', 'int', 'float', 'list', 'tuple', 'html', or 'xml'",
-            FieldNameNotFound => "Field name not found in model",
-            FieldTextWithValueAttr => "Field has text content but also has 'ref', 'eval', or 'search' attribute",
-            FieldIntContentInvalid => "Invalid content for int field",
-            FieldFloatContentInvalid => "Invalid content for float field",
-            FieldListInvalidChild => "Invalid child in list/tuple field; expected 'value'",
-            FieldModelWithoutEvalOrSearch => "'model' attribute is only allowed on field with 'eval' or 'search' attribute",
-            FieldUseWithoutSearch => "'use' attribute is only allowed on field with 'search' attribute",
-            FieldFileAndTextConflict => "Text content is not allowed on a field that contains a 'file' attribute",
+			// Field
+			FieldMissingName => "Field element missing required 'name' attribute",
+			FieldInvalidAttribute => "Field element has invalid attribute",
+			FieldRefAndEval => "Field cannot have both 'ref' and 'eval' attributes",
+			FieldRefAndSearch => "Field cannot have both 'ref' and 'search' attributes",
+			FieldEvalAndSearch => "Field cannot have both 'eval' and 'search' attributes",
+			FieldRefNotFound => "Referenced record not found",
+			FieldBase64MissingFile => "Field with type='base64' requires 'file' attribute",
+			FieldInvalidType => {
+				"Invalid field 'type' value; expected 'base64', 'char', 'int', 'float', 'list', 'tuple', 'html', or 'xml'"
+			}
+			FieldNameNotFound => "Field name not found in model",
+			FieldTextWithValueAttr => "Field has text content but also has 'ref', 'eval', or 'search' attribute",
+			FieldIntContentInvalid => "Invalid content for int field",
+			FieldFloatContentInvalid => "Invalid content for float field",
+			FieldListInvalidChild => "Invalid child in list/tuple field; expected 'value'",
+			FieldModelWithoutEvalOrSearch => {
+				"'model' attribute is only allowed on field with 'eval' or 'search' attribute"
+			}
+			FieldUseWithoutSearch => "'use' attribute is only allowed on field with 'search' attribute",
+			FieldFileAndTextConflict => "Text content is not allowed on a field that contains a 'file' attribute",
 
-            // Value
-            ValueMissingModel => "Value element missing required 'model' attribute",
-            ValueInvalidAttribute => "Value element has invalid attribute",
-            ValueInvalidChild => "Value element has invalid child",
-            ValueInvalidSearch => "Value 'search' attribute has invalid domain syntax",
-            ValueMissingSearchOrEval => "Value element requires 'search' or 'eval' attribute",
-            ValueSearchConflict => "'search' attribute is not allowed when eval, type, file, or text content is present",
-            ValueEvalConflict => "'eval' attribute is not allowed when search, type, file, or text content is present",
-            ValueTypeConflict => "'type' attribute is not allowed when search or eval attribute is present",
-            ValueFileConflict => "'file' attribute is not allowed when search or eval attribute is present",
-            ValueFileWithText => "Text content is not allowed on a value that contains a 'file' attribute",
+			// Value
+			ValueMissingModel => "Value element missing required 'model' attribute",
+			ValueInvalidAttribute => "Value element has invalid attribute",
+			ValueInvalidChild => "Value element has invalid child",
+			ValueInvalidSearch => "Value 'search' attribute has invalid domain syntax",
+			ValueMissingSearchOrEval => "Value element requires 'search' or 'eval' attribute",
+			ValueSearchConflict => {
+				"'search' attribute is not allowed when eval, type, file, or text content is present"
+			}
+			ValueEvalConflict => "'eval' attribute is not allowed when search, type, file, or text content is present",
+			ValueTypeConflict => "'type' attribute is not allowed when search or eval attribute is present",
+			ValueFileConflict => "'file' attribute is not allowed when search or eval attribute is present",
+			ValueFileWithText => "Text content is not allowed on a value that contains a 'file' attribute",
 
-            // Menuitem
-            MenuitemMissingId => "Menuitem element missing required 'id' attribute",
-            MenuitemInvalidAttribute => "Menuitem element has invalid attribute",
-            MenuitemHasChildren => "Menuitem element should not have child elements",
-            MenuitemActionNotFound => "Menuitem action reference not found",
-            MenuitemParentNotFound => "Menuitem parent reference not found",
-            MenuitemGroupsNotFound => "Menuitem groups reference not found",
-            MenuitemInvalidSequence => "Invalid 'sequence' value; expected an integer",
-            MenuitemSubmenuParentForbidden => "'parent' attribute is not allowed in submenuitems",
-            MenuitemSubmenuWebIconForbidden => "'web_icon' attribute is not allowed when parent is specified",
-            MenuitemActionWithSubmenu => "Submenuitem is not allowed when action and parent attributes are defined on a menuitem",
-            MenuitemInvalidChild => "Invalid child element in menuitem; only 'menuitem' children are allowed",
+			// Menuitem
+			MenuitemMissingId => "Menuitem element missing required 'id' attribute",
+			MenuitemInvalidAttribute => "Menuitem element has invalid attribute",
+			MenuitemHasChildren => "Menuitem element should not have child elements",
+			MenuitemActionNotFound => "Menuitem action reference not found",
+			MenuitemParentNotFound => "Menuitem parent reference not found",
+			MenuitemGroupsNotFound => "Menuitem groups reference not found",
+			MenuitemInvalidSequence => "Invalid 'sequence' value; expected an integer",
+			MenuitemSubmenuParentForbidden => "'parent' attribute is not allowed in submenuitems",
+			MenuitemSubmenuWebIconForbidden => "'web_icon' attribute is not allowed when parent is specified",
+			MenuitemActionWithSubmenu => {
+				"Submenuitem is not allowed when action and parent attributes are defined on a menuitem"
+			}
+			MenuitemInvalidChild => "Invalid child element in menuitem; only 'menuitem' children are allowed",
 
-            // Function
-            FunctionMissingModel => "Function element missing required 'model' attribute",
-            FunctionMissingName => "Function element missing required 'name' attribute",
-            FunctionInvalidAttribute => "Function element has invalid attribute",
-            FunctionInvalidChild => "Function element has invalid child; expected 'value' or 'function'",
-            FunctionModelNotFound => "Function model not found",
-            FunctionEvalWithValueChild => "Function cannot have 'value' children when 'eval' attribute is present",
-            FunctionEvalWithFunctionChild => "Function cannot have 'function' children when 'eval' attribute is present",
+			// Function
+			FunctionMissingModel => "Function element missing required 'model' attribute",
+			FunctionMissingName => "Function element missing required 'name' attribute",
+			FunctionInvalidAttribute => "Function element has invalid attribute",
+			FunctionInvalidChild => "Function element has invalid child; expected 'value' or 'function'",
+			FunctionModelNotFound => "Function model not found",
+			FunctionEvalWithValueChild => "Function cannot have 'value' children when 'eval' attribute is present",
+			FunctionEvalWithFunctionChild => {
+				"Function cannot have 'function' children when 'eval' attribute is present"
+			}
 
-            // Delete
-            DeleteMissingModel => "Delete element missing required 'model' attribute",
-            DeleteMissingIdOrSearch => "Delete element requires 'id' or 'search' attribute",
-            DeleteInvalidAttribute => "Delete element has invalid attribute",
-            DeleteHasChildren => "Delete element should not have child elements",
-            DeleteIdNotFound => "Delete 'id' reference not found",
-            DeleteModelNotFound => "Delete model not found",
-            DeleteIdAndSearchConflict => "Delete element cannot have both 'id' and 'search' attributes",
+			// Delete
+			DeleteMissingModel => "Delete element missing required 'model' attribute",
+			DeleteMissingIdOrSearch => "Delete element requires 'id' or 'search' attribute",
+			DeleteInvalidAttribute => "Delete element has invalid attribute",
+			DeleteHasChildren => "Delete element should not have child elements",
+			DeleteIdNotFound => "Delete 'id' reference not found",
+			DeleteModelNotFound => "Delete model not found",
+			DeleteIdAndSearchConflict => "Delete element cannot have both 'id' and 'search' attributes",
 
-            // Act_window
-            ActWindowMissingId => "Act_window element missing required 'id' attribute",
-            ActWindowMissingName => "Act_window element missing required 'name' attribute",
-            ActWindowMissingResModel => "Act_window element missing required 'res_model' attribute",
-            ActWindowInvalidAttribute => "Act_window element has invalid attribute",
-            ActWindowHasChildren => "Act_window element should not have child elements",
-            ActWindowResModelNotFound => "Act_window 'res_model' not found",
-            ActWindowSrcModelNotFound => "Act_window 'src_model' not found",
-            ActWindowInvalidViewMode => "Invalid 'view_mode' value",
-            ActWindowInvalidTarget => "Invalid 'target' value; expected 'current', 'new', 'inline', 'fullscreen', or 'main'",
-            ActWindowInvalidBindingType => "Invalid 'binding_type' value; expected 'action', 'action_form_only', or 'report'",
-            ActWindowInvalidBindingViews => "Invalid 'binding_views' format; expected comma-separated view types",
+			// Act_window
+			ActWindowMissingId => "Act_window element missing required 'id' attribute",
+			ActWindowMissingName => "Act_window element missing required 'name' attribute",
+			ActWindowMissingResModel => "Act_window element missing required 'res_model' attribute",
+			ActWindowInvalidAttribute => "Act_window element has invalid attribute",
+			ActWindowHasChildren => "Act_window element should not have child elements",
+			ActWindowResModelNotFound => "Act_window 'res_model' not found",
+			ActWindowSrcModelNotFound => "Act_window 'src_model' not found",
+			ActWindowInvalidViewMode => "Invalid 'view_mode' value",
+			ActWindowInvalidTarget => {
+				"Invalid 'target' value; expected 'current', 'new', 'inline', 'fullscreen', or 'main'"
+			}
+			ActWindowInvalidBindingType => {
+				"Invalid 'binding_type' value; expected 'action', 'action_form_only', or 'report'"
+			}
+			ActWindowInvalidBindingViews => "Invalid 'binding_views' format; expected comma-separated view types",
 
-            // Report
-            ReportMissingId => "Report element missing required 'id' attribute",
-            ReportMissingModel => "Report element missing required 'model' attribute",
-            ReportMissingName => "Report element missing required 'name' attribute",
-            ReportMissingFileOrString => "Report element requires 'file' or 'string' attribute",
-            ReportInvalidAttribute => "Report element has invalid attribute",
-            ReportHasChildren => "Report element should not have child elements",
-            ReportModelNotFound => "Report model not found",
-            ReportInvalidReportType => "Invalid 'report_type' value; expected 'qweb-html', 'qweb-pdf', or 'qweb-text'",
+			// Report
+			ReportMissingId => "Report element missing required 'id' attribute",
+			ReportMissingModel => "Report element missing required 'model' attribute",
+			ReportMissingName => "Report element missing required 'name' attribute",
+			ReportMissingFileOrString => "Report element requires 'file' or 'string' attribute",
+			ReportInvalidAttribute => "Report element has invalid attribute",
+			ReportHasChildren => "Report element should not have child elements",
+			ReportModelNotFound => "Report model not found",
+			ReportInvalidReportType => "Invalid 'report_type' value; expected 'qweb-html', 'qweb-pdf', or 'qweb-text'",
 
-            // Template
-            TemplateMissingId => "Template element missing required 'id' attribute",
-            TemplateInvalidAttribute => "Template element has invalid attribute",
-            TemplateInheritIdNotFound => "Template 'inherit_id' reference not found",
+			// Template
+			TemplateMissingId => "Template element missing required 'id' attribute",
+			TemplateInvalidAttribute => "Template element has invalid attribute",
+			TemplateInheritIdNotFound => "Template 'inherit_id' reference not found",
 
-            // Groups
-            GroupsRefNotFound => "Group reference not found",
-            GroupsEmptyValue => "Groups attribute has empty value",
+			// Groups
+			GroupsRefNotFound => "Group reference not found",
+			GroupsEmptyValue => "Groups attribute has empty value",
 
-            // General
-            UnknownElement => "Unknown element in data file",
-            XmlParseError => "XML parse error",
+			// General
+			UnknownElement => "Unknown element in data file",
+			XmlParseError => "XML parse error",
 
-            // Extended Value
-            ValueTypeRequiresFileOrText => "Empty value data; text data or 'file' attribute has to be provided when 'type' attribute is present",
-            ValueEmptyData => "Empty value data; one of text data, 'file', 'eval', or 'search' has to be provided",
-        }
+			// Extended Value
+			ValueTypeRequiresFileOrText => {
+				"Empty value data; text data or 'file' attribute has to be provided when 'type' attribute is present"
+			}
+			ValueEmptyData => "Empty value data; one of text data, 'file', 'eval', or 'search' has to be provided",
+		}
 	}
 }
 

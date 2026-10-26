@@ -80,10 +80,10 @@ impl Backend {
 				let node_range = node.byte_range();
 
 				// Skip if outside requested range
-				if let Some(ref br) = byte_range {
-					if node_range.end < br.start || node_range.start > br.end {
-						continue;
-					}
+				if let Some(ref br) = byte_range
+					&& (node_range.end < br.start || node_range.start > br.end)
+				{
+					continue;
 				}
 
 				match PyCompletions::from(capture.index) {
@@ -93,16 +93,12 @@ impl Backend {
 						// Remove quotes if present
 						let model_name = model_str.trim_matches(|c| c == '\'' || c == '"');
 
-						if !model_name.is_empty() {
-							if let Some(model_key) = _G(model_name) {
-								if self.index.models.contains_key(&model_key) {
-									if let Some(token) =
-										self.create_raw_token(node_range.clone(), token_types::CLASS, 0, rope)
-									{
-										raw_tokens.push(token);
-									}
-								}
-							}
+						if !model_name.is_empty()
+							&& let Some(model_key) = _G(model_name)
+							&& self.index.models.contains_key(&model_key)
+							&& let Some(token) = self.create_raw_token(node_range.clone(), token_types::CLASS, 0, rope)
+						{
+							raw_tokens.push(token);
 						}
 					}
 					Some(PyCompletions::FieldType) => {
@@ -118,14 +114,12 @@ impl Backend {
 
 						if !xml_id.is_empty() {
 							// Check if the XML ID exists in records
-							if let Some(key) = _G(xml_id) {
-								if self.index.records.get(&key).is_some() {
-									if let Some(token) =
-										self.create_raw_token(node_range.clone(), token_types::STRING, 0, rope)
-									{
-										raw_tokens.push(token);
-									}
-								}
+							if let Some(key) = _G(xml_id)
+								&& self.index.records.get(&key).is_some()
+								&& let Some(token) =
+									self.create_raw_token(node_range.clone(), token_types::STRING, 0, rope)
+							{
+								raw_tokens.push(token);
 							}
 						}
 					}
@@ -134,12 +128,11 @@ impl Backend {
 						let field_str = node.utf8_text(contents.as_bytes()).unwrap_or("");
 						let field_path = field_str.trim_matches(|c| c == '\'' || c == '"');
 
-						if !field_path.is_empty() {
-							if let Some(token) =
+						if !field_path.is_empty()
+							&& let Some(token) =
 								self.create_raw_token(node_range.clone(), token_types::PROPERTY, 0, rope)
-							{
-								raw_tokens.push(token);
-							}
+						{
+							raw_tokens.push(token);
 						}
 					}
 					Some(PyCompletions::Depends) => {

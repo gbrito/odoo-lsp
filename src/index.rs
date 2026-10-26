@@ -13,6 +13,7 @@ use globwalk::FileType;
 use ignore::Match;
 use ignore::gitignore::Gitignore;
 use lasso::ThreadedRodeo;
+use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use smart_default::SmartDefault;
 use tower_lsp_server::{Client, ls_types::*};
 use xmlparser::{Token, Tokenizer};
@@ -26,6 +27,7 @@ use crate::template::{NewTemplate, gather_templates};
 pub use crate::template::{Template, TemplateName};
 
 pub mod access;
+pub mod cache;
 pub mod controller;
 mod js;
 mod module;
@@ -35,8 +37,8 @@ mod template;
 
 pub use access::{AccessIndex, AccessRule, AccessRuleId};
 pub use controller::{
-    AuthType, ControllerClass, ControllerRoute, HttpMethod, ReadonlyValue, RouteConverter,
-    RouteIndex, RouteParam, RoutePath, RouteType,
+	AuthType, ControllerClass, ControllerRoute, HttpMethod, ReadonlyValue, RouteConverter, RouteIndex, RouteParam,
+	RoutePath, RouteType,
 };
 pub use js::JsQuery;
 pub use module::ModuleEntry;
@@ -92,6 +94,33 @@ pub struct Index {
 	/// ir.config_parameter key -> definition sites (XML records, config_parameter= kwargs, set_param() calls)
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub config_parameters: DashMap<ImStr, Vec<MinLoc>>,
+	/// Directories holding the copy to use of modules that exist more than once below a root
+	/// (git worktrees or plain copies next to each other), most recently chosen first.
+	/// See [`Index::prefer_checkout_of`].
+	pub(crate) preferred_checkouts: std::sync::RwLock<Vec<PathBuf>>,
+	/// Counts requests to rebuild the index, so that a burst of them results in a single rebuild.
+	pub(crate) refresh_requests: std::sync::atomic::AtomicU64,
+	/// `index.vendored` of the project configuration, see [`NOT_INDEXED`].
+	pub vendored: std::sync::atomic::AtomicBool,
+	/// Models extended by modules that are *not* loaded, see
+	/// [`get_unloaded_auto_install_for_model`](Self::get_unloaded_auto_install_for_model).
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) unloaded_module_extends: DashMap<ModuleName, Arc<HashSet<String>>>,
+	/// JavaScript is useless to a Python-only session, so it is only indexed once a document that
+	/// can refer to it (JS, XML) is opened.
+	pub(crate) js_wanted: std::sync::atomic::AtomicBool,
+	/// Modules whose JavaScript has been (or is being) indexed.
+	#[default(_code = "DashMap::with_shard_amount(4)")]
+	pub(crate) js_indexed: DashMap<ModuleName, ()>,
+	/// Parts of loaded modules still to be indexed in the background, see [`Index::run_deferred`].
+	#[default(_code = "queue()")]
+	pub(crate) deferred: Queue<Deferred>,
+	/// See [`Prewarm`]; only served while [`deferred`](Self::deferred) is empty.
+	#[default(_code = "queue()")]
+	pub(crate) prewarm: Queue<Prewarm>,
+	/// JavaScript parts currently being indexed by [`Index::run_deferred`].
+	pub(crate) deferred_js_inflight: std::sync::atomic::AtomicUsize,
+	pub(crate) deferred_js_done: tokio::sync::Notify,
 	/// Modules claimed (marked `loaded`) by a [`load_module`](Self::load_module) call that is still
 	/// indexing them. Request handlers run in parallel, so another call depending on one of these
 	/// must wait for [`modules_indexed`](Self::modules_indexed) instead of treating it as ready.
@@ -112,6 +141,18 @@ pub struct Index {
 	pub call_graph: crate::call_graph::CallGraph,
 }
 
+/// Work handed to [`Index::run_deferred`]. The receiving end waits here until the server has
+/// been initialized and that task takes it.
+pub(crate) type Queue<T> = (
+	tokio::sync::mpsc::UnboundedSender<T>,
+	std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<T>>>,
+);
+
+fn queue<T>() -> Queue<T> {
+	let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+	(sender, std::sync::Mutex::new(Some(receiver)))
+}
+
 pub struct AstCacheItem {
 	pub tree: tree_sitter::Tree,
 	pub rope: Rope,
@@ -119,6 +160,7 @@ pub struct AstCacheItem {
 
 pub type ModuleName = Symbol<ModuleEntry>;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Output {
 	// Nothing,
 	Xml {
@@ -156,6 +198,32 @@ impl Index {
 			!locs.is_empty()
 		});
 	}
+	/// Forgets every root, module and everything indexed from them, so that the index can be
+	/// rebuilt from what is on disk now. Reloading is cheap thanks to the persistent [`cache`];
+	/// tracking where each entry came from well enough to remove it selectively is not.
+	///
+	/// [`preferred_checkouts`](Self::preferred_checkouts) survives: it is a user decision.
+	pub fn clear(&self) {
+		self.roots.clear();
+		self.records.clear();
+		self.templates.clear();
+		self.models.clear();
+		self.functions.clear();
+		self.components.clear();
+		self.widgets.clear();
+		self.actions.clear();
+		self.access_rules.clear();
+		self.routes.clear();
+		self.services.clear();
+		self.hooks.clear();
+		self.config_parameters.clear();
+		self.unloaded_module_extends.clear();
+		self.js_indexed.clear();
+		self.unloaded_auto_install.clear();
+		self.transitive_deps_cache.clear();
+		self.ast_cache.invalidate_all();
+		self.call_graph.clear();
+	}
 	pub fn delete_marked_entries(&self) {
 		self.records.retain(|_, record| !record.deleted);
 		self.models.retain(|_, model| !model.deleted);
@@ -178,15 +246,18 @@ impl Index {
 		if self.roots.contains_key(root) {
 			return Ok(());
 		}
+		let discovery = std::time::Instant::now();
 
-		let manifests = ok!(
-			globwalk::glob_builder(root.join("**/__manifest__.py").to_string_lossy())
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build(),
-			"Could not glob into {:?}",
-			root
-		);
+		let mut manifests = find_manifests(root);
+		// The first copy of a module to be registered wins, so preferred checkouts go first.
+		if let Ok(preferred) = self.preferred_checkouts.read()
+			&& !preferred.is_empty()
+		{
+			manifests.sort_by_key(|manifest| {
+				let checkout = manifest.parent().and_then(Path::parent);
+				(preferred.iter().position(|dir| Some(dir.as_path()) == checkout)).unwrap_or(usize::MAX)
+			});
+		}
 		let mut gitignore = ignore::gitignore::GitignoreBuilder::new(root);
 		gitignore
 			.add(".gitignore")
@@ -197,8 +268,7 @@ impl Index {
 			.ok();
 
 		for manifest in manifests {
-			let Ok(manifest) = manifest else { continue };
-			let Some(module_dir) = manifest.path().parent() else {
+			let Some(module_dir) = manifest.parent() else {
 				continue;
 			};
 			fn matched_top_to_bottom(gitignore: &Gitignore, path: &Path) -> bool {
@@ -226,7 +296,7 @@ impl Index {
 			);
 			match self.roots.entry(root.into()).or_default().entry(module_key.into()) {
 				std::collections::hash_map::Entry::Vacant(entry) => {
-					let manifest_info = parse_manifest_info(manifest.path())
+					let manifest_info = parse_manifest_info(&manifest)
 						.inspect_err(|err| {
 							warn!(
 								"could not parse manifest for {}: {}",
@@ -277,6 +347,13 @@ impl Index {
 		debug!("Checking for auto_install modules after adding root");
 		let auto_install_check = self.find_auto_install_modules(&HashSet::new());
 		debug!("Found {} auto_install modules to check", auto_install_check.len());
+		self.queue_prewarm(root);
+		info!(
+			"discovered {} modules under {} in {:?}",
+			self.roots.get(root).map_or(0, |modules| modules.len()),
+			root.display(),
+			discovery.elapsed()
+		);
 
 		Ok(())
 	}
@@ -521,82 +598,55 @@ impl Index {
 		&self,
 		model_name: &str,
 	) -> Option<(ModuleName, Vec<(ModuleName, Vec<ModuleName>)>)> {
-		// Check each unloaded auto_install module to see if it extends the given model
-		for entry in self.unloaded_auto_install.iter() {
-			let module_name = *entry.key();
-
-			// Find the module's root and path
-			let Some(root_path) = self.find_root_from_module(module_name) else {
-				continue;
-			};
-
-			let Some(root) = self.roots.get(&root_path) else {
-				continue;
-			};
-
-			let Some(module_entry) = root.get(&module_name) else {
-				continue;
-			};
-
-			// Check if this module extends the given model by scanning its Python files
-			let module_path = root_path.join(module_entry.path.as_str());
-			if self.check_module_extends_model(&module_path, model_name) {
-				return Some((module_name, entry.value().clone()));
-			}
-		}
-		None
-	}
-
-	/// Check if a module extends a specific model by scanning its Python files
-	fn check_module_extends_model(&self, module_path: &Path, target_model: &str) -> bool {
-		// Look for Python files in the module
-		let models_path = module_path.join("models");
-		let py_files = if models_path.exists() {
-			// Check models directory
-			std::fs::read_dir(&models_path).ok()
-		} else {
-			// Check module root
-			std::fs::read_dir(module_path).ok()
-		};
-
-		let Some(entries) = py_files else {
-			return false;
-		};
-
-		for entry in entries.flatten() {
-			let path = entry.path();
-			if path.extension().and_then(|s| s.to_str()) != Some("py") {
-				continue;
-			}
-
-			// Read and parse the Python file
-			let Ok(contents) = test_utils::fs::read_to_string(&path) else {
-				continue;
-			};
-
-			// Parse models from the file
-			let Ok(models) = index_models(&contents) else {
-				continue;
-			};
-
-			// Check if any model inherits from the target model
-			for model in models {
-				match &model.type_ {
-					ModelType::Base { ancestors, .. } => {
-						if ancestors.iter().any(|ancestor| ancestor.as_str() == target_model) {
-							return true;
-						}
-					}
-					ModelType::Inherit(inherits) => {
-						if inherits.iter().any(|inherit| inherit.as_str() == target_model) {
-							return true;
+		// This runs for every unresolved attribute of every diagnostics pass, so it must not
+		// touch the sources: which models a module extends is read from its (persistently
+		// cached) index, once per module, and the first batch is computed in parallel.
+		let unknown = (self.unloaded_auto_install.iter())
+			.map(|entry| *entry.key())
+			.filter(|module| !self.unloaded_module_extends.contains_key(module))
+			.filter_map(|module| {
+				let root_path = self.find_root_from_module(module)?;
+				let root = self.roots.get(&root_path)?;
+				let module_dir = root_path.join(root.get(&module)?.path.as_str());
+				Some((module, _I(root_path.to_string_lossy()), module_dir))
+			})
+			.collect::<Vec<_>>();
+		let vendored = self.vendored.load(Relaxed);
+		let extends = unknown
+			.into_par_iter()
+			.map(|(module, root, module_dir)| {
+				let mut extended = HashSet::new();
+				let effort = Effort::Index { parallel: false };
+				let indexed = index_module(root, module, &module_dir, Part::Core, effort, vendored);
+				for output in indexed.map(|(outputs, _)| outputs).unwrap_or_default() {
+					let Output::Models { models, .. } = output else {
+						continue;
+					};
+					for model in models {
+						match model.type_ {
+							ModelType::Base { ancestors, .. } => {
+								extended.extend(ancestors.iter().map(|model| model.to_string()))
+							}
+							ModelType::Inherit(inherits) => {
+								extended.extend(inherits.iter().map(|model| model.to_string()))
+							}
 						}
 					}
 				}
-			}
+				(module, Arc::new(extended))
+			})
+			.collect::<Vec<_>>();
+		for (module, extended) in extends {
+			self.unloaded_module_extends.insert(module, extended);
 		}
 
-		false
+		for entry in self.unloaded_auto_install.iter() {
+			let extends = self.unloaded_module_extends.get(entry.key());
+			if extends.is_some_and(|extended| extended.contains(model_name)) {
+				return Some((*entry.key(), entry.value().clone()));
+			}
+		}
+		None
 	}
 
 	/// Waits until none of `modules` is being indexed by a concurrent [`load_module`](Self::load_module).
@@ -610,6 +660,255 @@ impl Index {
 				return;
 			}
 			indexed.await;
+		}
+	}
+	/// Merges what was learned from one file into the index.
+	fn apply_output(&self, outputs: Output) {
+		match outputs {
+			Output::Xml {
+				records,
+				metadata,
+				templates,
+			} => {
+				self.insert_config_parameters(metadata.iter().flatten().filter_map(|meta| match meta {
+					RecordMetadata::ConfigParameterKey { key, location } => Some((key.clone(), location.clone())),
+					_ => None,
+				}));
+				self.records.append(records.into_iter().zip(metadata));
+				self.templates.append(templates);
+			}
+			Output::Models {
+				path,
+				models,
+				functions,
+				routes,
+				config_parameters,
+			} => {
+				self.models.append(path, false, &models);
+				self.insert_config_parameters(config_parameters);
+				// Index functions
+				use crate::model::Function;
+				self.functions.append(
+					path,
+					functions.into_iter().map(|f| {
+						let name_sym: Symbol<Function> = _I(&f.name).into();
+						(name_sym, f.location)
+					}),
+				);
+				// Index controller routes
+				for route in routes {
+					self.routes.insert(route);
+				}
+			}
+			Output::JsItems {
+				components,
+				widgets,
+				actions,
+				services,
+			} => {
+				self.components.extend(components);
+				for (widget, loc) in widgets {
+					if !self.widgets.contains_key(&widget) {
+						self.widgets.insert(widget, loc);
+					}
+				}
+				for (action, loc) in actions {
+					if !self.actions.contains_key(&action) {
+						self.actions.insert(action, loc);
+					}
+				}
+				for service in services {
+					self.services.add_or_update(service);
+				}
+			}
+			Output::AccessRules { rules } => {
+				self.access_rules.append(rules);
+			}
+		}
+	}
+	/// Queues every module of `root` for the background pre-warmer, unless the cache already
+	/// holds all of them for the root's current checkout.
+	fn queue_prewarm(&self, root: &Path) {
+		if cache::dir().is_none() {
+			return;
+		}
+		let vendored = self.vendored.load(Relaxed);
+		let state = root_state(root);
+		if let Some(state) = state
+			&& cache::is_fresh(&prewarm_key(root, vendored), state)
+		{
+			debug!("{} is fully cached", root.display());
+			return;
+		}
+		// One pre-warmer per root across all running servers. A session that finds the root taken
+		// does not come back to it: everything it needs itself is indexed on demand anyway, and
+		// should the other server exit early, the next server start picks up where it left off.
+		let key = prewarm_key(root, vendored);
+		let lock = cache::try_lock_job(&key);
+		if lock.is_none() && cache::lock_is_supported() {
+			debug!("another server is pre-warming {}", root.display());
+			return;
+		}
+		let Some(modules) = self.roots.get(root) else { return };
+		let root_key = _I(root.to_string_lossy());
+		for (&module, entry) in modules.iter() {
+			_ = (self.prewarm.0).send(Prewarm::Module(module, root_key, root.join(entry.path.as_str())));
+		}
+		_ = self.prewarm.0.send(Prewarm::RootDone {
+			root: root.to_owned(),
+			state,
+			lock,
+		});
+	}
+	/// Indexes the JavaScript of every module loaded so far, and of every module loaded from now on.
+	/// Called when the first document that can refer to components, widgets, actions or
+	/// services is opened.
+	pub(crate) async fn ensure_js(&self) {
+		self.js_wanted.store(true, Relaxed);
+		let mut work = vec![];
+		for root in self.roots.iter() {
+			let root_display = root.key().to_string_lossy();
+			for (&module_key, module) in root.iter() {
+				if module.loaded.load(Relaxed) && self.js_indexed.insert(module_key, ()).is_none() {
+					work.push((
+						module_key,
+						_I(&root_display),
+						Path::new(&*root_display).join(&module.path),
+					));
+				}
+			}
+		}
+		if work.is_empty() {
+			self.await_deferred_js().await;
+			return;
+		}
+		let started = std::time::Instant::now();
+		let module_count = work.len();
+		let vendored = self.vendored.load(Relaxed);
+		let (results, mut outputs) = tokio::sync::mpsc::unbounded_channel();
+		let indexer = tokio::task::spawn_blocking(move || {
+			work.into_par_iter()
+				.for_each_with(results, |results, (module_key, root_key, module_dir)| {
+					let full = Effort::Index { parallel: true };
+					if let Some((outputs, _)) =
+						index_module(root_key, module_key, &module_dir, Part::Js, full, vendored)
+					{
+						_ = results.send(outputs);
+					}
+				});
+		});
+		while let Some(batch) = outputs.recv().await {
+			for output in batch {
+				self.apply_output(output);
+			}
+		}
+		if let Err(err) = indexer.await {
+			warn!("JavaScript indexer failed: {err}");
+		}
+		info!(
+			"indexed the JavaScript of {module_count} modules in {:?}",
+			started.elapsed()
+		);
+		self.await_deferred_js().await;
+	}
+	/// Waits for the JavaScript the background indexer had already claimed.
+	async fn await_deferred_js(&self) {
+		loop {
+			let done = self.deferred_js_done.notified();
+			tokio::pin!(done);
+			done.as_mut().enable();
+			if self.deferred_js_inflight.load(Relaxed) == 0 {
+				return;
+			}
+			done.await;
+		}
+	}
+	/// Indexes, one file at a time, whatever a module load left out because it was neither
+	/// cached nor needed right away. The results end up in the persistent cache, so this is
+	/// paid once per Odoo update; afterwards every part of every module loads from disk.
+	///
+	/// Deliberately sequential: it must never compete with the work a user is waiting for.
+	pub async fn run_deferred(self: Arc<Self>) {
+		let Some(mut deferred) = self.deferred.1.lock().ok().and_then(|mut receiver| receiver.take()) else {
+			return;
+		};
+		let Some(mut prewarm) = self.prewarm.1.lock().ok().and_then(|mut receiver| receiver.take()) else {
+			return;
+		};
+		let started = std::time::Instant::now();
+		let mut parts = 0usize;
+		// (indexed in the background, already up to date) for the root being pre-warmed
+		let mut warmed = (0usize, 0usize);
+		loop {
+			tokio::select! {
+				// what a loaded module is still missing always goes first
+				biased;
+				Some(part) = deferred.recv() => {
+					self.index_deferred(part).await;
+					parts += 1;
+					if deferred.is_empty() {
+						let elapsed = started.elapsed();
+						info!("background indexing caught up: {parts} module parts so far, {elapsed:?} since start");
+					}
+				}
+				Some(prewarm) = prewarm.recv() => self.prewarm(prewarm, &mut warmed).await,
+				else => break,
+			}
+		}
+	}
+	/// Indexes one part a module load left out, and merges it into the index.
+	async fn index_deferred(&self, (module_key, root_key, module_dir, part): Deferred) {
+		let js = part == Part::Js;
+		if js {
+			// count first, claim second: `ensure_js` must never see neither
+			self.deferred_js_inflight.fetch_add(1, Relaxed);
+			if self.js_indexed.insert(module_key, ()).is_some() {
+				self.deferred_js_inflight.fetch_sub(1, Relaxed);
+				self.deferred_js_done.notify_waiters();
+				return;
+			}
+		}
+		let (effort, vendored) = (Effort::Index { parallel: false }, self.vendored.load(Relaxed));
+		let outputs = tokio::task::spawn_blocking(move || {
+			index_module(root_key, module_key, &module_dir, part, effort, vendored)
+		})
+		.await;
+		if let Ok(Some((outputs, _))) = outputs {
+			outputs.into_iter().for_each(|output| self.apply_output(output));
+		}
+		if js {
+			self.deferred_js_inflight.fetch_sub(1, Relaxed);
+			self.deferred_js_done.notify_waiters();
+		}
+	}
+	/// Gets one module of a root into the persistent cache without loading it.
+	async fn prewarm(&self, prewarm: Prewarm, (indexed, up_to_date): &mut (usize, usize)) {
+		match prewarm {
+			Prewarm::Module(module, root, module_dir) => {
+				let vendored = self.vendored.load(Relaxed);
+				let fresh = tokio::task::spawn_blocking(move || {
+					[Part::Core, Part::Js, Part::Tests]
+						.map(|part| index_module(root, module, &module_dir, part, Effort::Warm, vendored))
+						.iter()
+						.all(|warmed| matches!(warmed, Some((_, true))))
+				})
+				.await;
+				match fresh {
+					Ok(true) => *up_to_date += 1,
+					_ => *indexed += 1,
+				}
+			}
+			Prewarm::RootDone { root, state, lock } => {
+				if let Some(state) = state {
+					cache::store(&prewarm_key(&root, self.vendored.load(Relaxed)), state, &());
+				}
+				drop(lock);
+				info!(
+					"{} is fully cached: {indexed} modules indexed in the background, {up_to_date} were up to date",
+					root.display()
+				);
+				(*indexed, *up_to_date) = (0, 0);
+			}
 		}
 	}
 	async fn load_module(&self, module_name: ModuleName) -> Option<()> {
@@ -687,148 +986,84 @@ impl Index {
 			self.modules_indexed.notify_waiters();
 		});
 
-		let mut outputs = tokio::task::JoinSet::new();
-		for (module_key, root_key, module_dir) in work {
-			trace!("{} depends on {}", _R(module_name), _R(module_key));
-			info!("{} depends on {}", _R(module_name), _R(module_key));
-			if let Ok(xmls) = globwalk::glob_builder(format!("{}/**/*.xml", module_dir.display()))
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build()
-			{
-				for xml in xmls {
-					let Ok(xml) = xml else { continue };
-					let xml_path = xml.path().to_path_buf();
-					outputs.spawn_blocking(move || add_root_xml(root_key, xml_path, module_key));
-				}
-			}
-			if let Ok(pys) = globwalk::glob_builder(format!("{}/**/*.py", module_dir.display()))
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build()
-			{
-				for py in pys {
-					let py = match py {
-						Ok(entry) => entry,
-						Err(err) => {
-							debug!("{err}");
-							continue;
+		for (module_key, ..) in &work {
+			trace!("{} depends on {}", _R(module_name), _R(*module_key));
+			info!("{} depends on {}", _R(module_name), _R(*module_key));
+		}
+
+		// Index (or load from the persistent cache) module by module on rayon's bounded pool,
+		// streaming each module's results back as soon as they are ready.
+		enum Loaded {
+			Outputs(Vec<Output>),
+			/// The JavaScript of this module is in.
+			Js(ModuleName),
+			Deferred(Deferred),
+		}
+		let with_js = self.js_wanted.load(Relaxed);
+		let work = (work.into_iter())
+			.map(|(module_key, root_key, module_dir)| {
+				// claim it, so that a concurrent `ensure_js` does not index it as well
+				let js = with_js && self.js_indexed.insert(module_key, ()).is_none();
+				(module_key, root_key, module_dir, js)
+			})
+			.collect::<Vec<_>>();
+		let loading = std::time::Instant::now();
+		let module_count = work.len();
+		let vendored = self.vendored.load(Relaxed);
+		let cache_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let cache_hits_ = Arc::clone(&cache_hits);
+		let (results, mut outputs) = tokio::sync::mpsc::unbounded_channel();
+		let indexer = tokio::task::spawn_blocking(move || {
+			work.into_par_iter()
+				.for_each_with(results, |results, (module_key, root_key, module_dir, js)| {
+					let full = Effort::Index { parallel: true };
+					let core = index_module(root_key, module_key, &module_dir, Part::Core, full, vendored);
+					if let Some((outputs, cached)) = core {
+						if cached {
+							cache_hits_.fetch_add(1, Relaxed);
 						}
-					};
-					let path = py.path().to_path_buf();
-					outputs.spawn_blocking(move || add_root_py(root_key, path, module_key));
-				}
-			}
-			if _R(module_key) == BASE_MODEL
-				&& let Some(orm_source) = find_orm_source(&module_dir)
-			{
-				outputs.spawn_blocking(move || add_base_model(orm_source));
-			}
-			if let Ok(scripts) = globwalk::glob_builder(format!("{}/**/*.js", module_dir.display()))
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build()
-			{
-				for js in scripts {
-					let Ok(js) = js else { continue };
-					let path = js.path().to_path_buf();
-					outputs.spawn_blocking(move || js::add_root_js(root_key, path));
-				}
-			}
-			// Index security CSV files (ir.model.access.csv)
-			if let Ok(csvs) = globwalk::glob_builder(format!("{}/security/*.csv", module_dir.display()))
-				.file_type(FileType::FILE | FileType::SYMLINK)
-				.follow_links(true)
-				.build()
-			{
-				for csv in csvs {
-					let Ok(csv) = csv else { continue };
-					let path = csv.path().to_path_buf();
-					// Only process ir.model.access.csv files
-					if path
-						.file_name()
-						.map(|n| n.to_string_lossy().contains("ir.model.access"))
-						.unwrap_or(false)
-					{
-						outputs.spawn(add_root_csv(root_key, path, module_key));
+						_ = results.send(Loaded::Outputs(outputs));
 					}
-				}
+					// The rest only comes along when it is free (cached) or already asked for.
+					for part in [Part::Js, Part::Tests] {
+						let effort = if part == Part::Js && js {
+							full
+						} else {
+							Effort::CacheOnly
+						};
+						match index_module(root_key, module_key, &module_dir, part, effort, vendored) {
+							Some((outputs, _)) => {
+								_ = results.send(Loaded::Outputs(outputs));
+								if part == Part::Js {
+									_ = results.send(Loaded::Js(module_key));
+								}
+							}
+							None => {
+								_ = results.send(Loaded::Deferred((module_key, root_key, module_dir.clone(), part)))
+							}
+						}
+					}
+				});
+		});
+
+		while let Some(loaded) = outputs.recv().await {
+			match loaded {
+				Loaded::Outputs(batch) => batch.into_iter().for_each(|output| self.apply_output(output)),
+				Loaded::Js(module_key) => _ = self.js_indexed.insert(module_key, ()),
+				Loaded::Deferred(deferred) => _ = self.deferred.0.send(deferred),
 			}
 		}
 
-		while let Some(res) = outputs.join_next().await {
-			let outputs = match res {
-				Ok(Ok(out)) => out,
-				Ok(Err(err)) => {
-					warn!("task failed: {err}");
-					continue;
-				}
-				Err(err) => {
-					debug!("join error: {err}");
-					continue;
-				}
-			};
-			match outputs {
-				Output::Xml {
-					records,
-					metadata,
-					templates,
-				} => {
-					self.insert_config_parameters(metadata.iter().flatten().filter_map(|meta| match meta {
-						RecordMetadata::ConfigParameterKey { key, location } => Some((key.clone(), location.clone())),
-						_ => None,
-					}));
-					self.records.append(records.into_iter().zip(metadata));
-					self.templates.append(templates);
-				}
-				Output::Models {
-					path,
-					models,
-					functions,
-					routes,
-					config_parameters,
-				} => {
-					self.models.append(path, false, &models);
-					self.insert_config_parameters(config_parameters);
-					// Index functions
-					use crate::model::Function;
-					self.functions.append(
-						path,
-						functions.into_iter().map(|f| {
-							let name_sym: Symbol<Function> = _I(&f.name).into();
-							(name_sym, f.location)
-						}),
-					);
-					// Index controller routes
-					for route in routes {
-						self.routes.insert(route);
-				}
-			}
-			Output::JsItems {
-				components,
-				widgets,
-				actions,
-				services,
-			} => {
-				self.components.extend(components);
-				for (widget, loc) in widgets {
-					if !self.widgets.contains_key(&widget) {
-						self.widgets.insert(widget, loc);
-					}
-				}
-				for (action, loc) in actions {
-					if !self.actions.contains_key(&action) {
-						self.actions.insert(action, loc);
-					}
-				}
-				for service in services {
-					self.services.add_or_update(service);
-				}
-			}
-				Output::AccessRules { rules } => {
-					self.access_rules.append(rules);
-				}
-			}
+		if let Err(err) = indexer.await {
+			warn!("module indexer failed: {err}");
+		}
+		if module_count > 0 {
+			info!(
+				"{}: loaded {module_count} modules ({} from cache) in {:?}",
+				_R(module_name),
+				cache_hits.load(Relaxed),
+				loading.elapsed()
+			);
 		}
 
 		// Everything claimed here is indexed now; then make sure our other dependencies,
@@ -1029,6 +1264,65 @@ impl Index {
 			}
 		}
 	}
+	/// The directory of the module `path` is part of, and the one the index uses for that module.
+	/// They differ when the module exists more than once below a root and another copy won.
+	fn module_copies_of(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+		let module_dir = path
+			.ancestors()
+			.skip(1)
+			.find(|dir| dir.join("__manifest__.py").is_file())?;
+		let module: ModuleName = _G(module_dir.file_name()?.to_string_lossy())?.into();
+		let root = self.roots.iter().find(|root| module_dir.starts_with(root.key()))?;
+		let used = root.key().join(root.get(&module)?.path.as_str());
+		Some((module_dir.to_owned(), used))
+	}
+	/// Whether a change to `path` on disk makes the index stale: a source file of a loaded module
+	/// (of the copy in use), or a manifest, which changes the set of modules itself.
+	pub fn is_indexed_source(&self, path: &Path) -> bool {
+		let indexed = matches!(
+			path.extension().and_then(|ext| ext.to_str()),
+			Some("py" | "xml" | "js" | "csv")
+		);
+		if !indexed || self.find_root_of(path).is_none() {
+			return false;
+		}
+		if path.file_name().is_some_and(|name| name == "__manifest__.py") {
+			return true;
+		}
+		let Some((own, used)) = self.module_copies_of(path) else {
+			return false;
+		};
+		own == used
+			&& self.find_module_of(path).is_some_and(|module| {
+				(self.roots.iter()).any(|root| root.get(&module).is_some_and(|entry| entry.loaded.load(Relaxed)))
+			})
+	}
+	/// Whether `path` belongs to a copy of a module that the index does not use.
+	pub fn is_shadowed(&self, path: &Path) -> bool {
+		self.module_copies_of(path).is_some_and(|(own, used)| own != used)
+	}
+	/// Makes the checkout `path` belongs to (the directory holding its module) the preferred one
+	/// for every module it provides. Returns whether that changes anything, in which case the
+	/// index has to be rebuilt for the preference to take effect.
+	pub fn prefer_checkout_of(&self, path: &Path) -> bool {
+		let Some((own, used)) = self.module_copies_of(path) else {
+			return false;
+		};
+		let (Some(checkout), true) = (own.parent(), own != used) else {
+			return false;
+		};
+		let Ok(mut preferred) = self.preferred_checkouts.write() else {
+			return false;
+		};
+		preferred.retain(|dir| dir != checkout);
+		preferred.insert(0, checkout.to_owned());
+		info!(
+			"{} is now the preferred checkout (was {})",
+			checkout.display(),
+			used.display()
+		);
+		true
+	}
 	/// Has complexity of `O(len(self.roots))`
 	pub fn find_module_of(&self, path: &Path) -> Option<ModuleName> {
 		use std::path::Component;
@@ -1189,6 +1483,269 @@ fn parse_manifest_info(manifest: &Path) -> anyhow::Result<ManifestInfo> {
 	})
 }
 
+/// Parts of a module that are parsed at great cost for no benefit: vendored JavaScript
+/// libraries (pdf.js, ace, ...) and migration scripts define no models, records or components
+/// that other code refers to. A document the user actually opens is analysed regardless.
+///
+/// `index.vendored` in the project configuration indexes these as well.
+const NOT_INDEXED: [&str; 3] = ["!static/lib/**", "!migrations/**", "!upgrades/**"];
+
+/// Tests are a large part of a dependency closure, yet only matter for navigation into test code. They form their own [`Part`], kept out of the way of a cold start.
+const TESTS: [&str; 2] = ["**/tests/**", "**/test/**"];
+
+/// Finds the `__manifest__.py` of every module below `root`.
+///
+/// Modules do not nest, so a directory identified as a module is not searched any further:
+/// globbing for `**/__manifest__.py` instead visits every asset and translation directory of
+/// every module, on each server start.
+fn find_manifests(root: &Path) -> Vec<PathBuf> {
+	fn visit(dir: &Path, depth: usize, manifests: &mut Vec<PathBuf>) {
+		let manifest = dir.join("__manifest__.py");
+		if manifest.is_file() {
+			manifests.push(manifest);
+			return;
+		}
+		// symlinks are followed, so bound the descent instead of tracking cycles
+		if depth == 0 {
+			return;
+		}
+		let Ok(entries) = std::fs::read_dir(dir) else { return };
+		for entry in entries.flatten() {
+			let name = entry.file_name();
+			if name.as_encoded_bytes().starts_with(b".") || name == "node_modules" || name == "__pycache__" {
+				continue;
+			}
+			let path = entry.path();
+			// `is_dir` follows symlinks, `DirEntry::file_type` does not
+			if path.is_dir() {
+				visit(&path, depth - 1, manifests);
+			}
+		}
+	}
+	let mut manifests = vec![];
+	visit(root, 8, &mut manifests);
+	manifests.sort();
+	manifests
+}
+
+/// Modules are indexed, and cached, in independently loadable parts.
+///
+/// Loading a part from the cache is practically free, parsing it is not: only [`Part::Core`] is ever allowed to delay a cold
+/// start. The others are loaded when cached, and otherwise indexed in the background by
+/// [`Index::run_deferred`], or on demand by [`Index::ensure_js`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+	/// Python, XML and access rules: what every session needs.
+	Core,
+	/// Components, widgets, actions and services; useless to Python.
+	Js,
+	/// Everything under `tests/`, of any language.
+	Tests,
+}
+
+#[derive(Clone, Copy)]
+enum Effort {
+	/// Only answer from the persistent cache.
+	CacheOnly,
+	/// Parse on a cache miss; `parallel` spreads the files of the module over all cores.
+	Index { parallel: bool },
+	/// Make sure the cache has it, one file at a time, without decoding what is already there:
+	/// for modules that are not (yet) loaded. Yields no outputs.
+	Warm,
+}
+
+/// Lowest-priority background work: getting every module of a root into the persistent cache,
+/// whether or not this session ever loads it. Odoo core and enterprise are shared by every
+/// project on that version, so whichever session gets there first pays for all of them.
+pub(crate) enum Prewarm {
+	Module(ModuleName, Spur, PathBuf),
+	/// Every module of `root` has been queued before this marker; `state` is what the root's
+	/// version control looked like at that time.
+	///
+	/// Carries the root's pre-warm lock, so that it is held for as long as the modules queued
+	/// before it are being worked on, and released right after.
+	RootDone {
+		root: PathBuf,
+		state: Option<cache::Fingerprint>,
+		lock: Option<cache::Lock>,
+	},
+}
+
+/// Summarises the checkout state of a git root. `.git/index` is rewritten by every pull or
+/// checkout, which is the only way such a root (an Odoo checkout) ever changes. Edits that
+/// bypass git merely go unnoticed by the *pre-warmer*: loading a module always checks its files.
+fn root_state(root: &Path) -> Option<cache::Fingerprint> {
+	let mut state = cache::Fingerprint::default();
+	for file in [".git/HEAD", ".git/index"] {
+		let file = root.join(file);
+		state.add(&file, &std::fs::metadata(&file).ok()?);
+	}
+	Some(state)
+}
+
+fn prewarm_key(root: &Path, vendored: bool) -> String {
+	format!(
+		"prewarmed{}\n{}",
+		if vendored { "+vendored" } else { "" },
+		root.display()
+	)
+}
+
+/// A part of a module that was not cached and did not have to be indexed right away.
+pub(crate) type Deferred = (ModuleName, Spur, PathBuf, Part);
+
+/// Everything the index learns from one part of a module, straight from the persistent
+/// [cache] when none of its files changed since it was built.
+///
+/// Returns the outputs and whether they came from the cache, or `None` on a
+/// [`Effort::CacheOnly`] miss.
+fn index_module(
+	root: Spur,
+	module: ModuleName,
+	module_dir: &Path,
+	part: Part,
+	effort: Effort,
+	vendored: bool,
+) -> Option<(Vec<Output>, bool)> {
+	enum Kind {
+		Xml,
+		Python,
+		Js,
+		AccessCsv,
+		BaseModel,
+	}
+
+	let mut patterns = vec![];
+	match part {
+		Part::Core => patterns.extend(["**/*.xml", "**/*.py", "security/*.csv"]),
+		Part::Js => patterns.push("**/*.js"),
+		Part::Tests => {}
+	}
+	let tests = TESTS.map(|dir| [format!("{dir}/*.xml"), format!("{dir}/*.py"), format!("{dir}/*.js")]);
+	let not_tests = TESTS.map(|dir| format!("!{dir}"));
+	match part {
+		Part::Tests => patterns.extend(tests.iter().flatten().map(String::as_str)),
+		Part::Core | Part::Js => patterns.extend(not_tests.iter().map(String::as_str)),
+	}
+	if !vendored {
+		patterns.extend(NOT_INDEXED);
+	}
+
+	// A single walk both discovers the files and fingerprints them.
+	let mut files = vec![];
+	let mut fingerprint = cache::Fingerprint::default();
+	let walker = globwalk::GlobWalkerBuilder::from_patterns(module_dir, &patterns)
+		.file_type(FileType::FILE | FileType::SYMLINK)
+		.follow_links(true)
+		.build();
+	match walker {
+		Ok(walker) => {
+			for entry in walker {
+				let entry = match entry {
+					Ok(entry) => entry,
+					Err(err) => {
+						debug!("{err}");
+						continue;
+					}
+				};
+				let path = entry.into_path();
+				let kind = match path.extension().and_then(|ext| ext.to_str()) {
+					Some("xml") => Kind::Xml,
+					Some("py") => Kind::Python,
+					Some("js") => Kind::Js,
+					// Only process ir.model.access.csv files
+					Some("csv")
+						if (path.file_name())
+							.is_some_and(|name| name.to_string_lossy().contains("ir.model.access")) =>
+					{
+						Kind::AccessCsv
+					}
+					_ => continue,
+				};
+				if let Ok(meta) = std::fs::metadata(&path) {
+					fingerprint.add(&path, &meta);
+				}
+				files.push((kind, path));
+			}
+		}
+		Err(err) => warn!("could not walk {}: {err}", module_dir.display()),
+	}
+	if part == Part::Core
+		&& _R(module) == BASE_MODEL
+		&& let Some(orm_source) = find_orm_source(module_dir)
+	{
+		if let Ok(meta) = std::fs::metadata(&orm_source) {
+			fingerprint.add(&orm_source, &meta);
+		}
+		files.push((Kind::BaseModel, orm_source));
+	}
+
+	// The root is part of every cached path, the module name of every cached record.
+	let key = format!(
+		"{part:?}{}\n{}\n{}\n{}",
+		if vendored { "+vendored" } else { "" },
+		_R(root),
+		_R(module),
+		module_dir.display()
+	);
+	if files.is_empty() {
+		// nothing to parse, nothing worth a cache entry (most modules have no JS, many no tests)
+		return Some((vec![], true));
+	}
+	if matches!(effort, Effort::Warm) && cache::is_fresh(&key, fingerprint) {
+		return Some((vec![], true));
+	}
+	if !matches!(effort, Effort::Warm)
+		&& let Some(outputs) = cache::load::<Vec<Output>>(&key, fingerprint)
+	{
+		trace!("{} {part:?} loaded from cache", _R(module));
+		return Some((outputs, true));
+	}
+	let parallel = match effort {
+		Effort::CacheOnly => return None,
+		Effort::Index { parallel } => parallel,
+		Effort::Warm => false,
+	};
+
+	// Other servers (or another task of this one) may be about to parse these very files.
+	// One of us does it; the rest wait here and then find the finished entry.
+	let contended = std::time::Instant::now();
+	let _lock = cache::lock(&key);
+	if matches!(effort, Effort::Warm) {
+		if cache::is_fresh(&key, fingerprint) {
+			return Some((vec![], true));
+		}
+	} else if let Some(outputs) = cache::load::<Vec<Output>>(&key, fingerprint) {
+		trace!(
+			"{} {part:?} was indexed elsewhere while waiting {:?}",
+			_R(module),
+			contended.elapsed()
+		);
+		return Some((outputs, true));
+	}
+
+	let index_file = |(kind, path): (Kind, PathBuf)| {
+		let output = match kind {
+			Kind::Xml => add_root_xml(root, path, module),
+			Kind::Python => add_root_py(root, path, module),
+			Kind::Js => js::add_root_js(root, path),
+			Kind::AccessCsv => add_root_csv(root, path, module),
+			Kind::BaseModel => add_base_model(path),
+		};
+		output.inspect_err(|err| warn!("task failed: {err}")).ok()
+	};
+	let outputs = if parallel {
+		files.into_par_iter().filter_map(index_file).collect::<Vec<_>>()
+	} else {
+		files.into_iter().filter_map(index_file).collect::<Vec<_>>()
+	};
+	cache::store(&key, fingerprint, &outputs);
+	if matches!(effort, Effort::Warm) {
+		return Some((vec![], false));
+	}
+	Some((outputs, false))
+}
+
 fn add_root_xml(root: Spur, path: PathBuf, module_name: ModuleName) -> anyhow::Result<Output> {
 	let path_uri = PathSymbol::strip_root(root, &path);
 	let file = ok!(
@@ -1261,12 +1818,15 @@ fn add_root_xml(root: Spur, path: PathBuf, module_name: ModuleName) -> anyhow::R
 /// Parse an ir.model.access.csv file and extract access rules.
 ///
 /// CSV format: id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
-async fn add_root_csv(root: Spur, path: PathBuf, module_name: ModuleName) -> anyhow::Result<Output> {
-	use access::{parse_csv_bool, parse_group_ref, parse_model_ref, AccessRule};
+fn add_root_csv(root: Spur, path: PathBuf, module_name: ModuleName) -> anyhow::Result<Output> {
+	use access::{AccessRule, parse_csv_bool, parse_group_ref, parse_model_ref};
 
 	let path_uri = PathSymbol::strip_root(root, &path);
-	let file = ok!(tokio::fs::read(&path).await, "Could not read {}", path.display());
-	let file = String::from_utf8_lossy(&file);
+	let file = ok!(
+		test_utils::fs::read_to_string(&path),
+		"Could not read {}",
+		path.display()
+	);
 	let rope = Rope::from_str(&file);
 
 	let mut rules = vec![];
@@ -1291,10 +1851,7 @@ async fn add_root_csv(root: Spur, path: PathBuf, module_name: ModuleName) -> any
 
 	// Require at minimum id and model_id columns
 	let (Some(id_idx), Some(model_idx)) = (id_idx, model_idx) else {
-		debug!(
-			"CSV file {} missing required columns (id, model_id:id)",
-			path.display()
-		);
+		debug!("CSV file {} missing required columns (id, model_id:id)", path.display());
 		return Ok(Output::AccessRules { rules });
 	};
 
@@ -1322,10 +1879,7 @@ async fn add_root_csv(root: Spur, path: PathBuf, module_name: ModuleName) -> any
 			continue;
 		};
 
-		let name = name_idx
-			.and_then(|i| fields.get(i))
-			.map(|s| s.trim())
-			.unwrap_or(id);
+		let name = name_idx.and_then(|i| fields.get(i)).map(|s| s.trim()).unwrap_or(id);
 
 		// Parse group reference
 		let group_id = group_idx
@@ -1759,9 +2313,26 @@ pub fn index_models_with_config_parameters_in(
 }
 
 /// Struct representing a newly discovered module-level function
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct NewFunction {
 	pub name: ImStr,
 	pub location: MinLoc,
+}
+
+// Module-level (freestanding) functions. Lives here rather than with the other Python queries
+// because what it matches ends up in the persistent index cache, see `build.rs`.
+#[rustfmt::skip]
+query! {
+	ModuleFunction(FuncName, FuncBody);
+
+(module
+  (function_definition
+    name: (identifier) @FUNC_NAME) @FUNC_BODY)
+
+(module
+  (decorated_definition
+    (function_definition
+      name: (identifier) @FUNC_NAME)) @FUNC_BODY)
 }
 
 /// Index module-level functions from Python content
@@ -1773,8 +2344,11 @@ pub fn index_functions(contents: &[u8], path: PathSymbol) -> anyhow::Result<Vec<
 }
 
 /// [`index_functions`] on an already parsed `ast` of `contents`.
-pub fn index_functions_in(ast: &tree_sitter::Tree, contents: &[u8], path: PathSymbol) -> anyhow::Result<Vec<NewFunction>> {
-	use crate::python::ModuleFunction;
+pub fn index_functions_in(
+	ast: &tree_sitter::Tree,
+	contents: &[u8],
+	path: PathSymbol,
+) -> anyhow::Result<Vec<NewFunction>> {
 	use tracing::trace;
 
 	let query = ModuleFunction::query();
@@ -1788,18 +2362,16 @@ pub fn index_functions_in(ast: &tree_sitter::Tree, contents: &[u8], path: PathSy
 
 	while let Some(match_) = matches.next() {
 		match_count += 1;
-		trace!("index_functions: found match {} with {} captures", match_count, match_.captures.len());
-		let Some(name_node) = match_
-			.nodes_for_capture_index(ModuleFunction::FuncName as _)
-			.next()
-		else {
+		trace!(
+			"index_functions: found match {} with {} captures",
+			match_count,
+			match_.captures.len()
+		);
+		let Some(name_node) = match_.nodes_for_capture_index(ModuleFunction::FuncName as _).next() else {
 			continue;
 		};
 
-		let Some(body_node) = match_
-			.nodes_for_capture_index(ModuleFunction::FuncBody as _)
-			.next()
-		else {
+		let Some(body_node) = match_.nodes_for_capture_index(ModuleFunction::FuncBody as _).next() else {
 			continue;
 		};
 
@@ -1839,7 +2411,7 @@ pub fn index_controllers_in(
 	path: PathSymbol,
 	module: ModuleName,
 ) -> anyhow::Result<Vec<controller::ControllerRoute>> {
-	use controller::{parse_url_params, ControllerRoute};
+	use controller::{ControllerRoute, parse_url_params};
 	use tracing::trace;
 
 	let query = RouteQuery::query();
@@ -1852,14 +2424,10 @@ pub fn index_controllers_in(
 
 	while let Some(match_) = matches.next() {
 		// Extract controller class name
-		let Some(class_node) = match_
-			.nodes_for_capture_index(RouteQuery::ControllerClass as _)
-			.next()
-		else {
+		let Some(class_node) = match_.nodes_for_capture_index(RouteQuery::ControllerClass as _).next() else {
 			continue;
 		};
-		let controller_class =
-			ImStr::from(String::from_utf8_lossy(&contents[class_node.byte_range()]).as_ref());
+		let controller_class = ImStr::from(String::from_utf8_lossy(&contents[class_node.byte_range()]).as_ref());
 
 		// Extract parent class (if any)
 		let parent_class = match_
@@ -1868,30 +2436,20 @@ pub fn index_controllers_in(
 			.map(|n| String::from_utf8_lossy(&contents[n.byte_range()]).to_string());
 
 		// Extract route decorator arguments
-		let Some(route_args_node) = match_
-			.nodes_for_capture_index(RouteQuery::RouteArgs as _)
-			.next()
-		else {
+		let Some(route_args_node) = match_.nodes_for_capture_index(RouteQuery::RouteArgs as _).next() else {
 			continue;
 		};
 
 		// Extract decorator node for location
-		let Some(decorator_node) = match_
-			.nodes_for_capture_index(RouteQuery::RouteDecorator as _)
-			.next()
-		else {
+		let Some(decorator_node) = match_.nodes_for_capture_index(RouteQuery::RouteDecorator as _).next() else {
 			continue;
 		};
 
 		// Extract method name
-		let Some(method_name_node) = match_
-			.nodes_for_capture_index(RouteQuery::MethodName as _)
-			.next()
-		else {
+		let Some(method_name_node) = match_.nodes_for_capture_index(RouteQuery::MethodName as _).next() else {
 			continue;
 		};
-		let method_name =
-			ImStr::from(String::from_utf8_lossy(&contents[method_name_node.byte_range()]).as_ref());
+		let method_name = ImStr::from(String::from_utf8_lossy(&contents[method_name_node.byte_range()]).as_ref());
 
 		// Extract method parameters
 		let method_params = match_
@@ -1932,11 +2490,7 @@ pub fn index_controllers_in(
 		}
 	}
 
-	trace!(
-		"index_controllers: found {} routes in {:?}",
-		routes.len(),
-		path
-	);
+	trace!("index_controllers: found {} routes in {:?}", routes.len(), path);
 	Ok(routes)
 }
 
@@ -2131,7 +2685,7 @@ fn extract_method_params(node: Node, contents: &[u8]) -> Vec<ImStr> {
 			}
 			"default_parameter" | "typed_parameter" | "typed_default_parameter" => {
 				// Get the name from the first child
-				if let Some(name_node) = child.named_child(0) {
+				if let Some(name_node) = child.python_nth_named_child::<0>() {
 					let name = String::from_utf8_lossy(&contents[name_node.byte_range()]);
 					if name != "self" {
 						params.push(ImStr::from(name.as_ref()));
@@ -2140,7 +2694,7 @@ fn extract_method_params(node: Node, contents: &[u8]) -> Vec<ImStr> {
 			}
 			"list_splat_pattern" | "dictionary_splat_pattern" => {
 				// *args or **kwargs - get name without prefix
-				if let Some(name_node) = child.named_child(0) {
+				if let Some(name_node) = child.python_nth_named_child::<0>() {
 					let name = String::from_utf8_lossy(&contents[name_node.byte_range()]);
 					params.push(ImStr::from(name.as_ref()));
 				}
@@ -3017,7 +3571,7 @@ class ResConfigSettings(models.TransientModel):
 
 	#[test]
 	fn test_index_functions() {
-		use crate::python::ModuleFunction;
+		use super::ModuleFunction;
 		use tree_sitter::{QueryCursor, StreamingIterator};
 
 		let code = br#"
@@ -3034,19 +3588,19 @@ class SomeModel:
 def helper_with_decorator():
     pass
 "#;
-		
+
 		// Debug: check the query
 		let query = ModuleFunction::query();
 		println!("Query pattern count: {}", query.pattern_count());
 		println!("Query capture names: {:?}", query.capture_names());
-		
+
 		// Parse and print the tree
 		let mut parser = python_parser();
 		let ast = parser.parse(code, None).unwrap();
-		
+
 		println!("AST root: {:?}", ast.root_node());
 		println!("AST root kind: {}", ast.root_node().kind());
-		
+
 		// Manual query test
 		let mut cursor = QueryCursor::new();
 		let mut matches = cursor.matches(query, ast.root_node(), &code[..]);
@@ -3060,17 +3614,17 @@ def helper_with_decorator():
 			}
 		}
 		println!("Total matches: {}", match_count);
-		
+
 		// Now test index_functions
-		use super::{index_functions, PathSymbol};
+		use super::{PathSymbol, index_functions};
 		let path = PathSymbol::empty();
 		let functions = index_functions(code, path).unwrap();
-		
+
 		println!("Found {} functions", functions.len());
 		for f in &functions {
 			println!("  Function: '{}'", f.name);
 		}
-		
+
 		assert_eq!(functions.len(), 3, "Should find 3 module-level functions");
 		assert_eq!(<_ as AsRef<str>>::as_ref(&functions[0].name), "helper_returns_string");
 		assert_eq!(<_ as AsRef<str>>::as_ref(&functions[1].name), "helper_returns_int");
@@ -3110,8 +3664,13 @@ class Foo(Model):
 		let mut match_count = 0;
 		while let Some(m) = matches.next() {
 			match_count += 1;
-			if m.captures.len() > 0 {
-				println!("Unexpected match {} with {} captures (pattern {}):", match_count, m.captures.len(), m.pattern_index);
+			if !m.captures.is_empty() {
+				println!(
+					"Unexpected match {} with {} captures (pattern {}):",
+					match_count,
+					m.captures.len(),
+					m.pattern_index
+				);
 				for cap in m.captures {
 					let text = String::from_utf8_lossy(&code[cap.node.byte_range()]);
 					println!("  Capture {}: {} -> '{}'", cap.index, cap.node.kind(), text);
@@ -3119,9 +3678,12 @@ class Foo(Model):
 			}
 		}
 		println!("RouteQuery found {} matches", match_count);
-		
+
 		// Should match 0 (no @http.route or @route in the code)
-		assert_eq!(match_count, 0, "RouteQuery should not match @api.depends or other non-route decorators");
+		assert_eq!(
+			match_count, 0,
+			"RouteQuery should not match @api.depends or other non-route decorators"
+		);
 	}
 
 	#[test]
@@ -3177,7 +3739,10 @@ class MyController(http.Controller):
 			async move { index.wait_for_modules(&[module]).await }
 		});
 		tokio::time::sleep(Duration::from_millis(50)).await;
-		assert!(!waiter.is_finished(), "must wait while the module is still being indexed");
+		assert!(
+			!waiter.is_finished(),
+			"must wait while the module is still being indexed"
+		);
 
 		index.loading_modules.remove(&module);
 		index.modules_indexed.notify_waiters();

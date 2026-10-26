@@ -7,7 +7,7 @@
 
 use roxmltree::Node;
 
-use super::{attribute_value_range, node_tag_range, ValidationContext};
+use super::{ValidationContext, attribute_value_range, node_tag_range};
 use crate::xml::diagnostic_codes::XmlDiagnosticCode;
 
 /// Valid attributes for `<function>` element.
@@ -31,30 +31,30 @@ pub fn validate_function(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Validate model exists if specified
-	if let Some(model_name) = node.attribute("model") {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::FunctionModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = node.attribute("model")
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::FunctionModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	let has_eval = node.attribute("eval").is_some();
 
 	// Validate all attributes are known
 	for attr in node.attributes() {
-		if !VALID_FUNCTION_ATTRS.contains(&attr.name()) {
-			if let Some(range) = super::attribute_name_range(node, attr.name()) {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::FunctionInvalidAttribute,
-					range,
-					&format!("Unknown attribute '{}' on function element", attr.name()),
-				);
-			}
+		if !VALID_FUNCTION_ATTRS.contains(&attr.name())
+			&& let Some(range) = super::attribute_name_range(node, attr.name())
+		{
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::FunctionInvalidAttribute,
+				range,
+				&format!("Unknown attribute '{}' on function element", attr.name()),
+			);
 		}
 	}
 
@@ -95,16 +95,16 @@ pub fn validate_function(ctx: &mut ValidationContext<'_>, node: &Node) {
 fn validate_function_value(ctx: &mut ValidationContext<'_>, node: &Node) {
 	// Value elements in function can have model, search, and eval attributes
 	// Validate model exists if specified
-	if let Some(model_name) = node.attribute("model") {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ValueMissingModel,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = node.attribute("model")
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::ValueMissingModel,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 }
 
@@ -127,41 +127,41 @@ pub fn validate_delete(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Validate model exists if specified
-	if let Some(model_name) = model {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::DeleteModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = model
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::DeleteModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	// Validate id reference if present
-	if let Some(id) = node.attribute("id") {
-		if !id.is_empty() && !ctx.record_exists(id) {
-			if let Some(range) = attribute_value_range(node, "id") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::DeleteIdNotFound,
-					range,
-					&format!("Record '{}' not found", ctx.qualify_xmlid(id)),
-				);
-			}
-		}
+	if let Some(id) = node.attribute("id")
+		&& !id.is_empty()
+		&& !ctx.record_exists(id)
+		&& let Some(range) = attribute_value_range(node, "id")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::DeleteIdNotFound,
+			range,
+			&format!("Record '{}' not found", ctx.qualify_xmlid(id)),
+		);
 	}
 
 	// Validate all attributes are known
 	for attr in node.attributes() {
-		if !VALID_DELETE_ATTRS.contains(&attr.name()) {
-			if let Some(range) = super::attribute_name_range(node, attr.name()) {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::DeleteInvalidAttribute,
-					range,
-					&format!("Unknown attribute '{}' on delete element", attr.name()),
-				);
-			}
+		if !VALID_DELETE_ATTRS.contains(&attr.name())
+			&& let Some(range) = super::attribute_name_range(node, attr.name())
+		{
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::DeleteInvalidAttribute,
+				range,
+				&format!("Unknown attribute '{}' on delete element", attr.name()),
+			);
 		}
 	}
 

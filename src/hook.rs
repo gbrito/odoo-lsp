@@ -17,7 +17,7 @@ use crate::ImStr;
 use crate::utils::MinLoc;
 
 /// A hook call in a component's setup() method
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HookUsage {
 	/// The hook function name (e.g., "useState", "useService", "onMounted")
 	pub hook_name: ImStr,
@@ -30,7 +30,7 @@ pub struct HookUsage {
 }
 
 /// Parsed arguments for different hook types
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub enum HookArgs {
 	#[default]
 	None,
@@ -39,9 +39,7 @@ pub enum HookArgs {
 	/// useRef("refName")
 	Ref(ImStr),
 	/// useBus(bus, "eventName", callback)
-	Bus {
-		event: Option<ImStr>,
-	},
+	Bus { event: Option<ImStr> },
 	/// useHotkey("ctrl+s", callback)
 	Hotkey(ImStr),
 	/// useState(initialValue)
@@ -53,7 +51,7 @@ pub enum HookArgs {
 }
 
 /// Service definition discovered from Odoo codebase
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ServiceDefinition {
 	/// Service name (e.g., "orm", "notification")
 	pub name: ImStr,
@@ -157,6 +155,14 @@ impl core::ops::Deref for ServiceIndex {
 }
 
 impl ServiceIndex {
+	/// Forgets every discovered service; the built-in ones are kept.
+	pub fn clear(&self) {
+		self.inner.clear();
+		for service in builtin_services() {
+			self.inner.insert(service.name.clone(), service);
+		}
+	}
+
 	/// Initialize with built-in services
 	pub fn with_builtins() -> Self {
 		let index = Self::default();
@@ -210,6 +216,14 @@ impl core::ops::Deref for HookIndex {
 }
 
 impl HookIndex {
+	/// Forgets every discovered hook; the built-in ones are kept.
+	pub fn clear(&self) {
+		self.inner.clear();
+		for hook in builtin_hooks() {
+			self.inner.insert(hook.name.clone(), hook);
+		}
+	}
+
 	/// Initialize with built-in hooks
 	pub fn with_builtins() -> Self {
 		let index = Self::default();

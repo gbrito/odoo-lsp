@@ -7,7 +7,19 @@ use tower_lsp_server::{LspService, Server};
 use odoo_lsp::backend::Backend;
 use odoo_lsp::utils::CatchPanic;
 
+/// Keeps the persistent index cache of test runs out of the user's real cache directory.
+/// It is deliberately left enabled: a second run of the suite is served from it, which checks
+/// that a cached index behaves exactly like a freshly built one.
+fn isolate_index_cache() {
+	static ONCE: std::sync::Once = std::sync::Once::new();
+	ONCE.call_once(|| {
+		let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/odoo-lsp-test-cache");
+		odoo_lsp::index::cache::configure(None, Some(dir));
+	});
+}
+
 pub fn setup_lsp_server(concurrency_level: Option<usize>) -> async_lsp::ServerSocket {
+	isolate_index_cache();
 	let (service, socket) = LspService::build(Backend::new)
 		.custom_method("odoo-lsp/inspect-type", Backend::debug_inspect_type)
 		.finish();

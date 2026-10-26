@@ -98,6 +98,8 @@ strum = { version = "0.27", features = ["derive"] }
 
 serde.workspace = true
 serde_json.workspace = true
+postcard = { version = "1.1", default-features = false, features = ["use-std"] }
+fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 tree-sitter.workspace = true
 tree-sitter-python.workspace = true
 tokio.workspace = true
@@ -116,3 +118,7 @@ pretty_assertions.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.0.2", features = ["system", "fs"] }
+
+# musl's allocator makes the static build about three times slower under load.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

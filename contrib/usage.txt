@@ -10,6 +10,10 @@ USAGE:
 		Generate a tsconfig.json file for TypeScript support
 	odoo-lsp self-update [--nightly]
 		Update to the latest version available
+	odoo-lsp cache [clear]
+		Shows the location and size of the persistent index cache, or deletes it.
+		The cache is keyed by file sizes and modification times and maintains itself;
+		see the `index` section of .odoo_lsp to disable or relocate it.
 
 OPTIONS:
 	-h, --help

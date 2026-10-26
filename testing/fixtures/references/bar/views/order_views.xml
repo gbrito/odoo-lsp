@@ -1,0 +1,13 @@
+<odoo>
+	<record id="view_order_form_bar" model="ir.ui.view">
+		<field name="inherit_id" ref="foo.view_order_form"/>
+		<field name="arch" type="xml">
+			<field name="amount" position="after">
+				<field name="total"/>
+			</field>
+		</field>
+	</record>
+	<record id="line_one" model="ref.line">
+		<field name="amount">3</field>
+	</record>
+</odoo>

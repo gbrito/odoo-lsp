@@ -156,3 +156,25 @@ const _: () = {
 		"An optional ImStr must be as large as ImStr"
 	);
 };
+
+impl serde::Serialize for ImStr {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str(self.as_str())
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for ImStr {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Visitor;
+		impl serde::de::Visitor<'_> for Visitor {
+			type Value = ImStr;
+			fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+				formatter.write_str("a string")
+			}
+			fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<ImStr, E> {
+				Ok(ImStr::from(value))
+			}
+		}
+		deserializer.deserialize_str(Visitor)
+	}
+}

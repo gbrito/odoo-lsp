@@ -17,6 +17,8 @@ pub struct Config {
 	pub diagnostics: Option<DiagnosticsConfig>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub xml: Option<XmlConfig>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub index: Option<IndexConfig>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -116,6 +118,19 @@ impl DiagnosticsConfig {
 		// Fall back to default severity
 		Some(code.default_severity())
 	}
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct IndexConfig {
+	/// Whether the result of indexing a module is kept on disk and reused for as long as the
+	/// module's files are unchanged. Defaults to `true`. Shared by every workspace of the server.
+	pub cache: Option<bool>,
+	/// Where that cache lives. Defaults to the user's cache directory.
+	#[serde(rename = "cacheDir")]
+	pub cache_dir: Option<String>,
+	/// Whether vendored libraries (`static/lib`) and migration scripts are indexed as well.
+	/// Defaults to `false`.
+	pub vendored: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

@@ -1,0 +1,1 @@
+{"name": "bar", "depends": ["foo"]}

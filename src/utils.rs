@@ -21,6 +21,9 @@ pub use catch_panic::CatchPanic;
 mod spawn;
 pub use spawn::Spawn;
 
+mod deadline;
+pub use deadline::Deadline;
+
 use crate::index::PathSymbol;
 use crate::prelude::*;
 
@@ -149,7 +152,7 @@ impl<'a, T> EarlyReturn<'a, T> {
 }
 
 /// A more economical version of [Location].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MinLoc {
 	pub path: PathSymbol,
 	pub range: Range,
@@ -409,7 +412,7 @@ pub fn python_nth_named_child_matching<'node, const NTH: usize>(
 	}
 }
 
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 pub struct ByteOffset(pub usize);
 pub type ByteRange = core::ops::Range<ByteOffset>;
@@ -596,7 +599,11 @@ pub fn ride_out_contention<T>(mut attempt: impl FnMut() -> TryResult<T>) -> TryR
 						caller.file(),
 						caller.line(),
 						start.elapsed(),
-						if matches!(result, TryResult::Locked) { "gave up" } else { "resolved" },
+						if matches!(result, TryResult::Locked) {
+							"gave up"
+						} else {
+							"resolved"
+						},
 					);
 				}
 				return result;
@@ -1023,7 +1030,6 @@ mod tests {
 
 	#[test]
 	fn test_python_first_nth_child_matching() {
-
 		let contents = r#"[
 			# A comment
 			1,

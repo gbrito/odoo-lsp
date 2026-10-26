@@ -253,6 +253,25 @@ class TestDomains(Model):
         #                         ^diag Operator `not in` requires a list or tuple value, got integer
     )
 
+    # Valid: 'in' with expressions that are collections at runtime
+    value_in_expression_valid = fields.Many2one(
+        "res.partner",
+        domain=[("name", "in", NAMES), ("age", "not in", [age for age in AGES]), ("age", "in", {18, 21})],
+    )
+
+    # Invalid: a parenthesized string is still a string
+    value_in_paren_string_invalid = fields.Many2one(
+        "res.partner",
+        domain=[("name", "in", ("John"))],
+        #                      ^diag Operator `in` requires a list or tuple value, got parenthesized_expression
+    )
+
+    # Valid: attributes and calls, such as `records.ids`
+    value_in_attribute_valid = fields.Many2one(
+        "res.partner",
+        domain=[("child_ids", "in", PARTNERS.ids), ("tag_ids", "not in", sorted(TAG_IDS))],
+    )
+
     # ===========================================
     # Test: Three-level nested any (deep nesting)
     # ===========================================

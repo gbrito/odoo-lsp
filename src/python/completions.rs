@@ -25,29 +25,26 @@ use crate::xml::determine_csv_xmlid_subgroup;
 use super::{Mapped, PyCompletions, ThisModel, extract_string_needle_at_offset, top_level_stmt};
 
 /// Context for domain expression completions.
-/// 
+///
 /// Represents the position within a domain tuple where the cursor is located.
 #[derive(Debug, Clone)]
 pub enum DomainCompletionContext<'a> {
-    /// Cursor is in the field name position (first element)
-    /// Contains: (model_name, field_node, current_prefix)
-    Field {
-        model: String,
-        node: Node<'a>,
-    },
-    /// Cursor is in the operator position (second element)
-    Operator {
-        field_type: Option<FieldTypeCategory>,
-        node: Node<'a>,
-    },
-    /// Cursor is in the value position (third element)
-    Value {
-        field_type: Option<FieldTypeCategory>,
-        operator: String,
-        node: Node<'a>,
-        /// Selection choices if the field is a Selection field
-        selection_choices: Option<Vec<(String, String)>>,
-    },
+	/// Cursor is in the field name position (first element)
+	/// Contains: (model_name, field_node, current_prefix)
+	Field { model: String, node: Node<'a> },
+	/// Cursor is in the operator position (second element)
+	Operator {
+		field_type: Option<FieldTypeCategory>,
+		node: Node<'a>,
+	},
+	/// Cursor is in the value position (third element)
+	Value {
+		field_type: Option<FieldTypeCategory>,
+		operator: String,
+		node: Node<'a>,
+		/// Selection choices if the field is a Selection field
+		selection_choices: Option<Vec<(String, String)>>,
+	},
 }
 
 struct EarlyReturn<'a, T>(Option<Box<dyn FnOnce() -> BoxFuture<'a, T> + 'a + Send>>);
@@ -302,13 +299,13 @@ impl Backend {
 											self.index.complete_property_name(
 												needle,
 												range,
-										_R(model).into(),
-										rope,
-										Some(PropertyKind::Field),
-										None,
-										true,
-										false,
-										&mut items,
+												_R(model).into(),
+												rope,
+												Some(PropertyKind::Field),
+												None,
+												true,
+												false,
+												&mut items,
 											)?;
 											return Ok(Some(CompletionResponse::List(CompletionList {
 												is_incomplete: !items.has_space(),
@@ -321,12 +318,7 @@ impl Backend {
 								// Normal case - not an ERROR node
 								// Check if we're inside a subdomain and need to resolve the comodel
 								let resolved_model = self
-									.resolve_subdomain_model_context(
-										capture.node,
-										offset,
-										this_model.inner,
-										&contents,
-									)
+									.resolve_subdomain_model_context(capture.node, offset, this_model.inner, &contents)
 									.or_else(|| this_model.inner.map(|s| s.to_string()));
 
 								return self.python_completions_for_prop(
@@ -379,33 +371,33 @@ impl Backend {
 
 							let descriptor = &contents[capture.node.byte_range()];
 							if desc_value.byte_range().contains_end(offset) {
-							match descriptor {
-								"compute" | "search" | "inverse" | "related" | "inverse_name" => {
-									let prop_kind = if matches!(descriptor, "related" | "inverse_name") {
-										PropertyKind::Field
-									} else {
-										PropertyKind::Method
-									};
-									let (mapped_model, field_model_filter) = if descriptor == "inverse_name" {
-										(
-											super::extract_comodel_name(match_.captures, &contents)
-												.map(|comodel_name| &contents[comodel_name.byte_range().shrink(1)]),
-											this_model.inner,
-										)
-									} else {
-										(this_model.inner, None)
-									};
-									return self.python_completions_for_prop(
-										root,
-										match_,
-										offset,
-										desc_value,
-										mapped_model,
-										&contents,
-										completions_limit,
-										Some(prop_kind),
-										field_model_filter,
-										rope,
+								match descriptor {
+									"compute" | "search" | "inverse" | "related" | "inverse_name" => {
+										let prop_kind = if matches!(descriptor, "related" | "inverse_name") {
+											PropertyKind::Field
+										} else {
+											PropertyKind::Method
+										};
+										let (mapped_model, field_model_filter) = if descriptor == "inverse_name" {
+											(
+												super::extract_comodel_name(match_.captures, &contents)
+													.map(|comodel_name| &contents[comodel_name.byte_range().shrink(1)]),
+												this_model.inner,
+											)
+										} else {
+											(this_model.inner, None)
+										};
+										return self.python_completions_for_prop(
+											root,
+											match_,
+											offset,
+											desc_value,
+											mapped_model,
+											&contents,
+											completions_limit,
+											Some(prop_kind),
+											field_model_filter,
+											rope,
 										);
 									}
 									"comodel_name" => {
@@ -424,46 +416,23 @@ impl Backend {
 										});
 										break 'match_;
 									}
-								"groups" => {
-									// complete res.groups records
-									let range = desc_value.byte_range().shrink(1);
-									let value = Cow::from(ok!(rope.try_slice(range.clone())));
-									let mut ref_ = None;
-									determine_csv_xmlid_subgroup(&mut ref_, (&value, range), offset);
-									let (needle, range) = some!(ref_);
-									let needle = needle[..offset - range.start - 1].to_string();
-									early_return.lift(move || async move {
-										let mut items = MaxVec::new(completions_limit);
-										self.index.complete_xml_id(
-											&needle,
-											range.map_unit(ByteOffset),
-											rope,
-											Some(&["res.groups".into()]),
-											current_module,
-											None,
-											&mut items,
-										)?;
-										Ok(Some(CompletionResponse::List(CompletionList {
-											is_incomplete: !items.has_space(),
-											items: items.into_inner(),
-										})))
-									});
-									break 'match_;
-								}
-								"definition" => {
-									// Complete definition path for Properties fields
-									// Format: "many2one_field.properties_definition_field"
-									let range = desc_value.byte_range().shrink(1);
-									if range.is_empty() {
-										// Empty string - complete Many2one fields
-										let model = this_model.inner.map(String::from);
+									"groups" => {
+										// complete res.groups records
+										let range = desc_value.byte_range().shrink(1);
+										let value = Cow::from(ok!(rope.try_slice(range.clone())));
+										let mut ref_ = None;
+										determine_csv_xmlid_subgroup(&mut ref_, (&value, range), offset);
+										let (needle, range) = some!(ref_);
+										let needle = needle[..offset - range.start - 1].to_string();
 										early_return.lift(move || async move {
 											let mut items = MaxVec::new(completions_limit);
-											self.complete_definition_m2o_fields(
-												model.as_deref(),
-												"",
+											self.index.complete_xml_id(
+												&needle,
+												range.map_unit(ByteOffset),
 												rope,
-
+												Some(&["res.groups".into()]),
+												current_module,
+												None,
 												&mut items,
 											)?;
 											Ok(Some(CompletionResponse::List(CompletionList {
@@ -473,16 +442,40 @@ impl Backend {
 										});
 										break 'match_;
 									}
+									"definition" => {
+										// Complete definition path for Properties fields
+										// Format: "many2one_field.properties_definition_field"
+										let range = desc_value.byte_range().shrink(1);
+										if range.is_empty() {
+											// Empty string - complete Many2one fields
+											let model = this_model.inner.map(String::from);
+											early_return.lift(move || async move {
+												let mut items = MaxVec::new(completions_limit);
+												self.complete_definition_m2o_fields(
+													model.as_deref(),
+													"",
+													rope,
+													&mut items,
+												)?;
+												Ok(Some(CompletionResponse::List(CompletionList {
+													is_incomplete: !items.has_space(),
+													items: items.into_inner(),
+												})))
+											});
+											break 'match_;
+										}
 
-									let value = ok!(rope.try_slice(range.clone()));
-									let cursor_in_value = offset - range.start; // range is already shrunk past the quote
-									let value_str = Cow::from(value);
+										let value = ok!(rope.try_slice(range.clone()));
+										let cursor_in_value = offset - range.start; // range is already shrunk past the quote
+										let value_str = Cow::from(value);
 
-									if let Some(dot_pos) = value_str.find('.') {
-										if cursor_in_value > dot_pos {
+										if let Some(dot_pos) = value_str.find('.')
+											&& cursor_in_value > dot_pos
+										{
 											// After the dot - complete PropertiesDefinition fields
 											let m2o_field = value_str[..dot_pos].to_string();
-											let needle = value_str[dot_pos + 1..cursor_in_value.min(value_str.len())].to_string();
+											let needle = value_str[dot_pos + 1..cursor_in_value.min(value_str.len())]
+												.to_string();
 											let model = this_model.inner.map(String::from);
 											early_return.lift(move || async move {
 												let mut items = MaxVec::new(completions_limit);
@@ -500,49 +493,48 @@ impl Backend {
 											});
 											break 'match_;
 										}
-									}
 
-									// Before or at the dot - complete Many2one fields
-									let needle = if let Some(dot_pos) = value_str.find('.') {
-										value_str[..cursor_in_value.min(dot_pos)].to_string()
-									} else {
-										value_str[..cursor_in_value.min(value_str.len())].to_string()
-									};
-									let model = this_model.inner.map(String::from);
-									early_return.lift(move || async move {
+										// Before or at the dot - complete Many2one fields
+										let needle = if let Some(dot_pos) = value_str.find('.') {
+											value_str[..cursor_in_value.min(dot_pos)].to_string()
+										} else {
+											value_str[..cursor_in_value.min(value_str.len())].to_string()
+										};
+										let model = this_model.inner.map(String::from);
+										early_return.lift(move || async move {
+											let mut items = MaxVec::new(completions_limit);
+											self.complete_definition_m2o_fields(
+												model.as_deref(),
+												&needle,
+												rope,
+												&mut items,
+											)?;
+											Ok(Some(CompletionResponse::List(CompletionList {
+												is_incomplete: !items.has_space(),
+												items: items.into_inner(),
+											})))
+										});
+										break 'match_;
+									}
+									"config_parameter" => {
+										if desc_value.kind() != "string" {
+											continue;
+										}
+										let range = desc_value.byte_range().shrink(1);
+										let needle = &contents[range.clone()][..offset - range.start];
 										let mut items = MaxVec::new(completions_limit);
-										self.complete_definition_m2o_fields(
-											model.as_deref(),
-											&needle,
+										self.index.complete_config_parameter(
+											needle,
+											range.map_unit(ByteOffset),
 											rope,
 											&mut items,
 										)?;
-										Ok(Some(CompletionResponse::List(CompletionList {
+										return Ok(Some(CompletionResponse::List(CompletionList {
 											is_incomplete: !items.has_space(),
 											items: items.into_inner(),
-										})))
-									});
-									break 'match_;
-								}
-								"config_parameter" => {
-									if desc_value.kind() != "string" {
-										continue;
+										})));
 									}
-									let range = desc_value.byte_range().shrink(1);
-									let needle = &contents[range.clone()][..offset - range.start];
-									let mut items = MaxVec::new(completions_limit);
-									self.index.complete_config_parameter(
-										needle,
-										range.map_unit(ByteOffset),
-										rope,
-										&mut items,
-									)?;
-									return Ok(Some(CompletionResponse::List(CompletionList {
-										is_incomplete: !items.has_space(),
-										items: items.into_inner(),
-									})));
-								}
-								_ => {}
+									_ => {}
 								}
 							}
 
@@ -557,8 +549,12 @@ impl Backend {
 							let range = range.shrink(1);
 							let needle = &contents[range.clone()][..offset - range.start];
 							let mut items = MaxVec::new(completions_limit);
-							self.index
-								.complete_config_parameter(needle, range.map_unit(ByteOffset), rope, &mut items)?;
+							self.index.complete_config_parameter(
+								needle,
+								range.map_unit(ByteOffset),
+								rope,
+								&mut items,
+							)?;
 							return Ok(Some(CompletionResponse::List(CompletionList {
 								is_incomplete: !items.has_space(),
 								items: items.into_inner(),
@@ -639,11 +635,14 @@ impl Backend {
 							let prefix_len = offset.saturating_sub(inner_start);
 							let prefix = full_content[..prefix_len.min(full_content.len())].to_string();
 							let lsp_range = rope_conv(inner_range.map_unit(ByteOffset), rope);
-							
+
 							early_return.lift(move || async move {
 								let items: Vec<CompletionItem> = domain::get_operator_completions(field_type)
 									.into_iter()
-									.filter(|item| prefix.is_empty() || item.label.to_lowercase().starts_with(&prefix.to_lowercase()))
+									.filter(|item| {
+										prefix.is_empty()
+											|| item.label.to_lowercase().starts_with(&prefix.to_lowercase())
+									})
 									.map(|mut item| {
 										// Set text edit to replace the entire operator string
 										item.text_edit = Some(CompletionTextEdit::Edit(TextEdit {
@@ -653,7 +652,7 @@ impl Backend {
 										item
 									})
 									.collect();
-								
+
 								Ok(Some(CompletionResponse::List(CompletionList {
 									is_incomplete: false,
 									items,
@@ -661,71 +660,48 @@ impl Backend {
 							});
 							break 'match_;
 						}
-						DomainCompletionContext::Value { field_type, operator, node, selection_choices, .. } => {
+						DomainCompletionContext::Value {
+							field_type,
+							operator,
+							node,
+							selection_choices,
+							..
+						} => {
 							// Value completion
 							// For selection fields with '=' or 'in' operators, offer selection choices
-							if let Some(choices) = selection_choices {
-								if matches!(operator.as_str(), "=" | "!=" | "in" | "not in" | "=?") {
-									let range = node.byte_range();
-									// Check if we're inside a string
-									if node.kind() == "string" && range.len() >= 2 {
-										let inner_range = range.clone().shrink(1);
-										let inner_start = range.start + 1;
-										let prefix_len = offset.saturating_sub(inner_start);
-										let inner_content = contents[inner_range.clone()].to_string();
-										let prefix = inner_content[..prefix_len.min(inner_content.len())].to_string();
-										let lsp_range = rope_conv(inner_range.map_unit(ByteOffset), rope);
-										
-										early_return.lift(move || async move {
-											let items: Vec<CompletionItem> = choices
-												.iter()
-												.filter(|(value, _)| prefix.is_empty() || value.starts_with(&prefix))
-												.map(|(value, label)| {
-													CompletionItem {
-														label: value.clone(),
-														kind: Some(CompletionItemKind::ENUM_MEMBER),
-														detail: Some(label.clone()),
-														label_details: Some(CompletionItemLabelDetails {
-															detail: None,
-															description: Some("Selection value".to_string()),
-														}),
-														text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-															range: lsp_range,
-															new_text: value.clone(),
-														})),
-														..Default::default()
-													}
-												})
-												.collect();
-											
-											Ok(Some(CompletionResponse::List(CompletionList {
-												is_incomplete: false,
-												items,
-											})))
-										});
-										break 'match_;
-									}
-								}
-							}
-							
-							// For boolean fields, offer True/False
-							if field_type == Some(FieldTypeCategory::Boolean) {
-								if matches!(operator.as_str(), "=" | "!=" | "=?") && (node.kind() == "true" || node.kind() == "false" || node.kind() == "identifier") {
+							if let Some(choices) = selection_choices
+								&& matches!(operator.as_str(), "=" | "!=" | "in" | "not in" | "=?")
+							{
+								let range = node.byte_range();
+								// Check if we're inside a string
+								if node.kind() == "string" && range.len() >= 2 {
+									let inner_range = range.clone().shrink(1);
+									let inner_start = range.start + 1;
+									let prefix_len = offset.saturating_sub(inner_start);
+									let inner_content = contents[inner_range.clone()].to_string();
+									let prefix = inner_content[..prefix_len.min(inner_content.len())].to_string();
+									let lsp_range = rope_conv(inner_range.map_unit(ByteOffset), rope);
+
 									early_return.lift(move || async move {
-										let items = vec![
-											CompletionItem {
-												label: "True".to_string(),
-												kind: Some(CompletionItemKind::KEYWORD),
-												detail: Some("Boolean value".to_string()),
+										let items: Vec<CompletionItem> = choices
+											.iter()
+											.filter(|(value, _)| prefix.is_empty() || value.starts_with(&prefix))
+											.map(|(value, label)| CompletionItem {
+												label: value.clone(),
+												kind: Some(CompletionItemKind::ENUM_MEMBER),
+												detail: Some(label.clone()),
+												label_details: Some(CompletionItemLabelDetails {
+													detail: None,
+													description: Some("Selection value".to_string()),
+												}),
+												text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+													range: lsp_range,
+													new_text: value.clone(),
+												})),
 												..Default::default()
-											},
-											CompletionItem {
-												label: "False".to_string(),
-												kind: Some(CompletionItemKind::KEYWORD),
-												detail: Some("Boolean value".to_string()),
-												..Default::default()
-											},
-										];
+											})
+											.collect();
+
 										Ok(Some(CompletionResponse::List(CompletionList {
 											is_incomplete: false,
 											items,
@@ -734,7 +710,35 @@ impl Backend {
 									break 'match_;
 								}
 							}
-							
+
+							// For boolean fields, offer True/False
+							if field_type == Some(FieldTypeCategory::Boolean)
+								&& matches!(operator.as_str(), "=" | "!=" | "=?")
+								&& (node.kind() == "true" || node.kind() == "false" || node.kind() == "identifier")
+							{
+								early_return.lift(move || async move {
+									let items = vec![
+										CompletionItem {
+											label: "True".to_string(),
+											kind: Some(CompletionItemKind::KEYWORD),
+											detail: Some("Boolean value".to_string()),
+											..Default::default()
+										},
+										CompletionItem {
+											label: "False".to_string(),
+											kind: Some(CompletionItemKind::KEYWORD),
+											detail: Some("Boolean value".to_string()),
+											..Default::default()
+										},
+									];
+									Ok(Some(CompletionResponse::List(CompletionList {
+										is_incomplete: false,
+										items,
+									})))
+								});
+								break 'match_;
+							}
+
 							// No specific value completion available
 							continue;
 						}
@@ -822,7 +826,7 @@ impl Backend {
 							}
 						} else if current.kind() == "string"
 							&& parent.kind() == "subscript"
-							&& let Some(lhs) = parent.named_child(0)
+							&& let Some(lhs) = parent.python_nth_named_child::<0>()
 							&& let Some((tid, _)) =
 								self.index
 									.type_of_range(root, dbg!(lhs).byte_range().map_unit(ByteOffset), &contents)
@@ -862,7 +866,7 @@ impl Backend {
 							// We're in a dict value position: {'field': '|'}
 							// Check if parent dict is in a create/write context with a model
 							let field_name = &contents[key_node.byte_range().shrink(1)];
-							
+
 							// Look up the tree to find the model context
 							if let Some(model_name) = this_model.inner.as_ref() {
 								let model_key = ModelName::from(_I(model_name));
@@ -879,11 +883,11 @@ impl Backend {
 									} else {
 										""
 									};
-									
-								let mut items = MaxVec::new(completions_limit);
-								for (value, _label) in choices.iter() {
-									if needle.is_empty() || value.starts_with(needle) {
-										items.push_checked(CompletionItem {
+
+									let mut items = MaxVec::new(completions_limit);
+									for (value, _label) in choices.iter() {
+										if needle.is_empty() || value.starts_with(needle) {
+											items.push_checked(CompletionItem {
 												label: value.to_string(),
 												kind: Some(CompletionItemKind::ENUM_MEMBER),
 												text_edit: Some(CompletionTextEdit::Edit(TextEdit {
@@ -894,7 +898,7 @@ impl Backend {
 											});
 										}
 									}
-									
+
 									if !items.is_empty() {
 										return Ok(Some(CompletionResponse::List(CompletionList {
 											is_incomplete: !items.has_space(),
@@ -912,16 +916,13 @@ impl Backend {
 				// First check if the LHS is Type::Env - if so, provide env attribute completions
 				if let Some((lhs, needle, range)) = Self::attribute_node_at_offset(offset, root, &contents)
 					&& let Some((tid, _scope)) =
-						self.index.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
+						self.index
+							.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
 					&& matches!(type_cache().resolve(tid), Type::Env)
 				{
 					let mut items = MaxVec::new(completions_limit);
-					self.index.complete_env_attributes(
-						needle,
-						range.map_unit(ByteOffset),
-						rope,
-						&mut items,
-					)?;
+					self.index
+						.complete_env_attributes(needle, range.map_unit(ByteOffset), rope, &mut items)?;
 					return Ok(Some(CompletionResponse::List(CompletionList {
 						is_incomplete: !items.has_space(),
 						items: items.into_inner(),
@@ -947,8 +948,7 @@ impl Backend {
 				})));
 			}
 		}
-		let result = some!(early_return.call().await);
-		result
+		some!(early_return.call().await)
 	}
 	/// `range` is the entire range of the mapped **string**, quotes included.
 	fn python_completions_for_prop(
@@ -1090,7 +1090,7 @@ impl Backend {
 	}
 
 	/// Find the full domain completion context at the given offset.
-	/// 
+	///
 	/// This is an enhanced version that returns detailed context about whether
 	/// the cursor is in field, operator, or value position.
 	pub(super) fn find_domain_completion_context_full<'a>(
@@ -1117,7 +1117,7 @@ impl Backend {
 				"tuple" | "parenthesized_expression" => {
 					// Domain tuple: ("field", "operator", value)
 					let tuple_node = if child.kind() == "parenthesized_expression" {
-						match child.named_child(0) {
+						match child.python_nth_named_child::<0>() {
 							Some(inner) if inner.kind() == "tuple" => inner,
 							_ => continue,
 						}
@@ -1225,33 +1225,33 @@ impl Backend {
 			};
 
 			// Check if cursor is in the value position (third element)
-			if let Some(val_node) = value_node {
-				if val_node.byte_range().contains(&offset) {
-					// Check if this is a subdomain operator and value is a list
-					if domain::is_subdomain_operator(&operator) && val_node.kind() == "list" {
-						// Resolve comodel and recurse into subdomain
-						let base_field = field_name.split('.').next().unwrap_or(&field_name);
-						if let Some(sub_comodel) = self.index.models.get_field_comodel(comodel_name, base_field) {
-							let sub_comodel_name = _R(sub_comodel);
-							return self.find_domain_completion_context_full(
-								val_node,
-								offset,
-								sub_comodel_name,
-								contents,
-								depth + 1,
-								max_depth,
-							);
-						}
+			if let Some(val_node) = value_node
+				&& val_node.byte_range().contains(&offset)
+			{
+				// Check if this is a subdomain operator and value is a list
+				if domain::is_subdomain_operator(&operator) && val_node.kind() == "list" {
+					// Resolve comodel and recurse into subdomain
+					let base_field = field_name.split('.').next().unwrap_or(&field_name);
+					if let Some(sub_comodel) = self.index.models.get_field_comodel(comodel_name, base_field) {
+						let sub_comodel_name = _R(sub_comodel);
+						return self.find_domain_completion_context_full(
+							val_node,
+							offset,
+							sub_comodel_name,
+							contents,
+							depth + 1,
+							max_depth,
+						);
 					}
-
-					// Return value context
-					return Some(DomainCompletionContext::Value {
-						field_type,
-						operator,
-						node: val_node,
-						selection_choices,
-					});
 				}
+
+				// Return value context
+				return Some(DomainCompletionContext::Value {
+					field_type,
+					operator,
+					node: val_node,
+					selection_choices,
+				});
 			}
 		}
 
@@ -1279,17 +1279,17 @@ impl Backend {
 		let Some(field) = fields.get(&field_key) else {
 			return (None, None);
 		};
-		
+
 		let type_str = _R(field.type_);
 		let field_type = FieldTypeCategory::from_field_type(type_str);
-		
+
 		// Get selection choices if available
 		let choices = field.choices.as_ref().map(|c| {
 			c.iter()
 				.map(|(val, label)| (val.to_string(), label.to_string()))
 				.collect()
 		});
-		
+
 		(Some(field_type), choices)
 	}
 
@@ -1301,9 +1301,7 @@ impl Backend {
 	) -> Vec<CompletionItem> {
 		domain::get_operator_completions(field_type)
 			.into_iter()
-			.filter(|item| {
-				current_prefix.is_empty() || item.label.starts_with(current_prefix)
-			})
+			.filter(|item| current_prefix.is_empty() || item.label.starts_with(current_prefix))
 			.collect()
 	}
 
@@ -1317,25 +1315,23 @@ impl Backend {
 	) -> Vec<CompletionItem> {
 		let inner_range = node.byte_range().shrink(1);
 		let lsp_range = rope_conv(inner_range.map_unit(ByteOffset), rope);
-		
+
 		choices
 			.iter()
 			.filter(|(value, _)| current_prefix.is_empty() || value.starts_with(current_prefix))
-			.map(|(value, label)| {
-				CompletionItem {
-					label: value.clone(),
-					kind: Some(CompletionItemKind::ENUM_MEMBER),
-					detail: Some(label.clone()),
-					label_details: Some(CompletionItemLabelDetails {
-						detail: None,
-						description: Some("Selection value".to_string()),
-					}),
-					text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-						range: lsp_range,
-						new_text: value.clone(),
-					})),
-					..Default::default()
-				}
+			.map(|(value, label)| CompletionItem {
+				label: value.clone(),
+				kind: Some(CompletionItemKind::ENUM_MEMBER),
+				detail: Some(label.clone()),
+				label_details: Some(CompletionItemLabelDetails {
+					detail: None,
+					description: Some("Selection value".to_string()),
+				}),
+				text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+					range: lsp_range,
+					new_text: value.clone(),
+				})),
+				..Default::default()
 			})
 			.collect()
 	}

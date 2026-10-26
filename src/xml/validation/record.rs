@@ -8,7 +8,7 @@
 
 use roxmltree::Node;
 
-use super::{attribute_value_range, node_tag_range, ValidationContext};
+use super::{ValidationContext, attribute_value_range, node_tag_range};
 use crate::xml::diagnostic_codes::XmlDiagnosticCode;
 
 /// Valid attributes for `<record>` element.
@@ -45,28 +45,28 @@ pub fn validate_record(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Validate model exists if specified
-	if let Some(model_name) = model {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::RecordModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = model
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::RecordModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	// Validate all attributes are known
 	for attr in node.attributes() {
-		if !VALID_RECORD_ATTRS.contains(&attr.name()) {
-			if let Some(range) = super::attribute_name_range(node, attr.name()) {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::RecordInvalidAttribute,
-					range,
-					&format!("Unknown attribute '{}' on record element", attr.name()),
-				);
-			}
+		if !VALID_RECORD_ATTRS.contains(&attr.name())
+			&& let Some(range) = super::attribute_name_range(node, attr.name())
+		{
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::RecordInvalidAttribute,
+				range,
+				&format!("Unknown attribute '{}' on record element", attr.name()),
+			);
 		}
 	}
 
@@ -181,10 +181,11 @@ fn validate_field(ctx: &mut ValidationContext<'_>, node: &Node, parent_model: Op
 				// Like the schema validation, stay quiet while the value is still a prefix of a
 				// valid one (the user may be mid-typing); only flag definitively wrong values.
 				let maybe_typing = VALID_FIELD_TYPES.iter().any(|valid| valid.starts_with(type_value));
-				if !VALID_FIELD_TYPES.contains(&type_value) && !maybe_typing {
-					if let Some(range) = attribute_value_range(node, "type") {
-						ctx.add_diagnostic(XmlDiagnosticCode::FieldInvalidType, range);
-					}
+				if !VALID_FIELD_TYPES.contains(&type_value)
+					&& !maybe_typing
+					&& let Some(range) = attribute_value_range(node, "type")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::FieldInvalidType, range);
 				}
 			}
 		}
@@ -212,18 +213,16 @@ fn validate_field(ctx: &mut ValidationContext<'_>, node: &Node, parent_model: Op
 			}
 			"model" => {
 				// model is only allowed when eval or search is present
-				if !has_eval && !has_search {
-					if let Some(range) = super::attribute_name_range(node, "model") {
-						ctx.add_diagnostic(XmlDiagnosticCode::FieldModelWithoutEvalOrSearch, range);
-					}
+				if !has_eval
+					&& !has_search && let Some(range) = super::attribute_name_range(node, "model")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::FieldModelWithoutEvalOrSearch, range);
 				}
 			}
 			"use" => {
 				// use is only allowed when search is present
-				if !has_search {
-					if let Some(range) = super::attribute_name_range(node, "use") {
-						ctx.add_diagnostic(XmlDiagnosticCode::FieldUseWithoutSearch, range);
-					}
+				if !has_search && let Some(range) = super::attribute_name_range(node, "use") {
+					ctx.add_diagnostic(XmlDiagnosticCode::FieldUseWithoutSearch, range);
 				}
 			}
 			"widget" | "position" | "mode" | "filter_domain" | "context" | "groups" => {}
@@ -246,14 +245,13 @@ fn validate_field(ctx: &mut ValidationContext<'_>, node: &Node, parent_model: Op
 		if !ref_value.is_empty()
 			&& !ctx.record_exists(ref_value)
 			&& ctx.backend.index.model_of_ir_model_xmlid(ref_value).is_none()
+			&& let Some(range) = attribute_value_range(node, "ref")
 		{
-			if let Some(range) = attribute_value_range(node, "ref") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::FieldRefNotFound,
-					range,
-					&format!("Referenced record '{}' not found", ctx.qualify_xmlid(ref_value)),
-				);
-			}
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::FieldRefNotFound,
+				range,
+				&format!("Referenced record '{}' not found", ctx.qualify_xmlid(ref_value)),
+			);
 		}
 	}
 
@@ -309,10 +307,10 @@ fn get_text_content(node: &Node) -> String {
 /// - Fields on view-related models (ir.ui.view, etc.)
 fn is_arch_content_field(name: &str, type_attr: Option<&str>, parent_model: Option<&str>) -> bool {
 	// Check field type
-	if let Some(t) = type_attr {
-		if t == "xml" || t == "html" {
-			return true;
-		}
+	if let Some(t) = type_attr
+		&& (t == "xml" || t == "html")
+	{
+		return true;
 	}
 
 	// Check field name
@@ -321,11 +319,11 @@ fn is_arch_content_field(name: &str, type_attr: Option<&str>, parent_model: Opti
 	}
 
 	// Check parent model - some models are known to contain arch content
-	if let Some(model) = parent_model {
-		if VIEW_MODELS.contains(&model) {
-			// For view models, assume most XML content is arch
-			return true;
-		}
+	if let Some(model) = parent_model
+		&& VIEW_MODELS.contains(&model)
+	{
+		// For view models, assume most XML content is arch
+		return true;
 	}
 
 	false
@@ -341,16 +339,16 @@ fn validate_record_nested(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Validate model exists if specified
-	if let Some(model_name) = model {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::RecordModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = model
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::RecordModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	// Validate child elements
@@ -385,18 +383,18 @@ fn validate_value(ctx: &mut ValidationContext<'_>, node: &Node) {
 			"name" | "model" | "use" => {}
 			"search" => {
 				has_search = true;
-				if has_eval || has_type_or_file_or_text {
-					if let Some(range) = super::attribute_name_range(node, "search") {
-						ctx.add_diagnostic(XmlDiagnosticCode::ValueSearchConflict, range);
-					}
+				if (has_eval || has_type_or_file_or_text)
+					&& let Some(range) = super::attribute_name_range(node, "search")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::ValueSearchConflict, range);
 				}
 			}
 			"eval" => {
 				has_eval = true;
-				if has_search || has_type_or_file_or_text {
-					if let Some(range) = super::attribute_name_range(node, "eval") {
-						ctx.add_diagnostic(XmlDiagnosticCode::ValueEvalConflict, range);
-					}
+				if (has_search || has_type_or_file_or_text)
+					&& let Some(range) = super::attribute_name_range(node, "eval")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::ValueEvalConflict, range);
 				}
 			}
 			"type" => {
@@ -408,10 +406,10 @@ fn validate_value(ctx: &mut ValidationContext<'_>, node: &Node) {
 					continue;
 				}
 				// type requires file or text content
-				if node.attribute("file").is_none() && !has_text {
-					if let Some(range) = super::attribute_name_range(node, "type") {
-						ctx.add_diagnostic(XmlDiagnosticCode::ValueTypeRequiresFileOrText, range);
-					}
+				if node.attribute("file").is_none()
+					&& !has_text && let Some(range) = super::attribute_name_range(node, "type")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::ValueTypeRequiresFileOrText, range);
 				}
 			}
 			"file" => {
@@ -424,10 +422,10 @@ fn validate_value(ctx: &mut ValidationContext<'_>, node: &Node) {
 					continue;
 				}
 				// file + search/eval conflict
-				if has_search || has_eval {
-					if let Some(range) = super::attribute_name_range(node, "file") {
-						ctx.add_diagnostic(XmlDiagnosticCode::ValueFileConflict, range);
-					}
+				if (has_search || has_eval)
+					&& let Some(range) = super::attribute_name_range(node, "file")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::ValueFileConflict, range);
 				}
 			}
 			_ => {

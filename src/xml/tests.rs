@@ -342,7 +342,7 @@ fn test_insert_in_scope_shadowing() {
 #[test]
 fn test_xml_completions_field_and_ref() {
 	crate::utils::init_for_test();
-	use crate::index::{ModuleEntry, _I};
+	use crate::index::{_I, ModuleEntry};
 	use crate::prelude::*;
 	use crate::test_utils::index::index_models_with_properties;
 	use crate::xml::{Index, Tokenizer};
@@ -409,7 +409,7 @@ class ResPartner(models.Model):
 
 #[test]
 fn test_xml_completions_template_name() {
-	use crate::index::{ModuleEntry, _I};
+	use crate::index::{_I, ModuleEntry};
 	use crate::test_utils::index::index_models_with_properties;
 	use crate::xml::Index;
 	use ropey::Rope;
@@ -505,7 +505,7 @@ fn test_gather_refs_field_groups_multiple() {
 
 #[test]
 fn test_xml_completions_field_groups() {
-	use crate::index::{ModuleEntry, PathSymbol, _I};
+	use crate::index::{_I, ModuleEntry, PathSymbol};
 	use crate::prelude::*;
 	use crate::record::Record;
 	use crate::utils::MinLoc;
@@ -592,7 +592,7 @@ fn test_xml_completions_field_groups() {
 
 #[test]
 fn test_menuitem_action_completion_multiple_types() {
-	use crate::index::{ModuleEntry, PathSymbol, _I};
+	use crate::index::{_I, ModuleEntry, PathSymbol};
 	use crate::prelude::*;
 	use crate::record::Record;
 	use crate::utils::MinLoc;

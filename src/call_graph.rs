@@ -18,15 +18,9 @@ use crate::utils::MinLoc;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallableId {
 	/// Model method identified by model name and method name.
-	Method {
-		model: String,
-		method: String,
-	},
+	Method { model: String, method: String },
 	/// Module-level function identified by file path and function name.
-	Function {
-		path: String,
-		name: String,
-	},
+	Function { path: String, name: String },
 }
 
 impl CallableId {
@@ -102,6 +96,15 @@ pub struct CallGraph {
 }
 
 impl CallGraph {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.incoming.clear();
+		self.outgoing.clear();
+		if let Ok(mut indexed_files) = self.indexed_files.write() {
+			indexed_files.clear();
+		}
+	}
+
 	/// Add a call relationship to the graph.
 	///
 	/// # Arguments
@@ -109,46 +112,28 @@ impl CallGraph {
 	/// * `callee` - The callable being invoked
 	/// * `location` - Location of the call expression
 	/// * `call_type` - Type of call (Direct or Super)
-	pub fn add_call(
-		&self,
-		caller: Option<CallableId>,
-		callee: CallableId,
-		location: MinLoc,
-		call_type: CallType,
-	) {
+	pub fn add_call(&self, caller: Option<CallableId>, callee: CallableId, location: MinLoc, call_type: CallType) {
 		// Add to incoming calls (callee -> callers)
-		self.incoming
-			.entry(callee.clone())
-			.or_default()
-			.push(CallSite {
-				location: location.clone(),
-				caller: caller.clone(),
-				call_type,
-			});
+		self.incoming.entry(callee.clone()).or_default().push(CallSite {
+			location: location.clone(),
+			caller: caller.clone(),
+			call_type,
+		});
 
 		// Add to outgoing calls (caller -> callees) if caller is known
 		if let Some(caller) = caller {
-			self.outgoing
-				.entry(caller)
-				.or_default()
-				.push((callee, location));
+			self.outgoing.entry(caller).or_default().push((callee, location));
 		}
 	}
 
 	/// Get all call sites that invoke a callable (incoming calls).
 	pub fn get_incoming(&self, callee: &CallableId) -> Vec<CallSite> {
-		self.incoming
-			.get(callee)
-			.map(|v| v.value().clone())
-			.unwrap_or_default()
+		self.incoming.get(callee).map(|v| v.value().clone()).unwrap_or_default()
 	}
 
 	/// Get all callees from a callable (outgoing calls).
 	pub fn get_outgoing(&self, caller: &CallableId) -> Vec<(CallableId, MinLoc)> {
-		self.outgoing
-			.get(caller)
-			.map(|v| v.value().clone())
-			.unwrap_or_default()
+		self.outgoing.get(caller).map(|v| v.value().clone()).unwrap_or_default()
 	}
 
 	/// Clear all call data associated with a specific file.
@@ -189,14 +174,12 @@ impl CallGraph {
 	/// This is used when a model is re-indexed.
 	pub fn clear_model(&self, model: &str) {
 		// Remove incoming calls to this model's methods
-		self.incoming.retain(|callee, _| {
-			!matches!(callee, CallableId::Method { model: m, .. } if m == model)
-		});
+		self.incoming
+			.retain(|callee, _| !matches!(callee, CallableId::Method { model: m, .. } if m == model));
 
 		// Remove outgoing calls from this model's methods
-		self.outgoing.retain(|caller, _| {
-			!matches!(caller, CallableId::Method { model: m, .. } if m == model)
-		});
+		self.outgoing
+			.retain(|caller, _| !matches!(caller, CallableId::Method { model: m, .. } if m == model));
 	}
 
 	/// Check if a file has been indexed for call collection.
@@ -236,7 +219,7 @@ mod tests {
 			},
 		}
 	}
-	
+
 	fn make_path(root: &str, subpath: &str) -> PathSymbol {
 		use crate::index::symbol::_I;
 		PathSymbol::strip_root(_I(root), std::path::Path::new(&format!("{}/{}", root, subpath)))
@@ -245,7 +228,7 @@ mod tests {
 	#[test]
 	fn test_add_and_get_calls() {
 		let graph = CallGraph::default();
-		
+
 		let caller = CallableId::method("sale.order", "action_confirm");
 		let callee = CallableId::method("sale.order", "_check_order_state");
 		let path = make_path("/test", "file.py");
@@ -268,7 +251,7 @@ mod tests {
 	#[test]
 	fn test_super_calls() {
 		let graph = CallGraph::default();
-		
+
 		let caller = CallableId::method("sale.order.custom", "action_confirm");
 		let callee = CallableId::method("sale.order", "action_confirm");
 		let path = make_path("/test", "custom.py");
@@ -284,14 +267,14 @@ mod tests {
 	#[test]
 	fn test_clear_file() {
 		let graph = CallGraph::default();
-		
+
 		let caller1 = CallableId::function("/test/a.py", "func_a");
 		let caller2 = CallableId::function("/test/b.py", "func_b");
 		let callee = CallableId::function("/test/c.py", "func_c");
 
 		let path_a = make_path("/test", "a.py");
 		let path_b = make_path("/test", "b.py");
-		
+
 		let loc_a = make_loc(path_a, 10);
 		let loc_b = make_loc(path_b, 20);
 

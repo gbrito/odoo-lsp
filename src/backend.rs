@@ -24,10 +24,8 @@ use crate::analyze::{Scope, Type, TypeId, type_cache};
 use crate::prelude::*;
 
 use crate::component::{Prop, PropDescriptor};
-use crate::config::{
-	CompletionsConfig, Config, DiagnosticsConfig, ModuleConfig, ReferencesConfig, XmlConfig,
-};
-use crate::index::{Component, Index, ModuleName, RecordId, Symbol, SymbolSet};
+use crate::config::{CompletionsConfig, Config, DiagnosticsConfig, ModuleConfig, ReferencesConfig, XmlConfig};
+use crate::index::{Component, Index, ModuleName, Symbol, SymbolSet};
 use crate::model::{Field, FieldKind, Method, ModelEntry, ModelLocation, ModelName, PropertyKind};
 use crate::python::top_level_stmt;
 use crate::record::Record;
@@ -49,10 +47,14 @@ pub struct BackendInner {
 	pub record_ranges: DashMap<String, Box<[ByteRange]>>,
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub ast_map: DashMap<String, Tree>,
-	pub index: Index,
+	/// Shared so that background indexing can outlive the request that queued it.
+	pub index: Arc<Index>,
 	pub workspaces: Workspaces,
 	#[default(_code = "Semaphore::init_semaphore()")]
 	pub root_setup: Semaphore,
+	/// Taken while diagnostics are pushed, see [`push_diagnostics`](Backend::push_diagnostics).
+	#[default(_code = "tokio::sync::Semaphore::new(1)")]
+	pub diagnostics_turn: tokio::sync::Semaphore,
 	pub capabilities: Capabilities,
 	pub project_config: BackendConfig,
 }
@@ -118,6 +120,8 @@ pub struct TextDocumentItem {
 	pub language: Option<Language>,
 	pub old_rope: Option<Rope>,
 	pub open: bool,
+	/// Whether to push diagnostics to a client that does not pull them.
+	pub diagnose: bool,
 }
 
 pub enum Text {
@@ -167,7 +171,12 @@ impl RenameableSymbol {
 					if part.is_empty() {
 						return Err("XML ID parts cannot be empty".to_string());
 					}
-					if !part.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false) {
+					if !part
+						.chars()
+						.next()
+						.map(|c| c.is_alphabetic() || c == '_')
+						.unwrap_or(false)
+					{
 						return Err("XML ID must start with a letter or underscore".to_string());
 					}
 					if !part.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -194,11 +203,18 @@ impl RenameableSymbol {
 			}
 			RenameableSymbol::TemplateName(_) => {
 				// Template names: similar to XML IDs but can have multiple dots
-				if !new_name.chars().next().map(|c| c.is_alphabetic() || c == '_').unwrap_or(false) {
+				if !new_name
+					.chars()
+					.next()
+					.map(|c| c.is_alphabetic() || c == '_')
+					.unwrap_or(false)
+				{
 					return Err("Template name must start with a letter or underscore".to_string());
 				}
 				if !new_name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') {
-					return Err("Template name can only contain alphanumeric characters, underscores, and dots".to_string());
+					return Err(
+						"Template name can only contain alphanumeric characters, underscores, and dots".to_string(),
+					);
 				}
 				Ok(())
 			}
@@ -409,6 +425,49 @@ impl Backend {
 	}
 
 	#[instrument(skip_all, ret)]
+	/// Rebuilds the index from what is on disk now, then replays the open documents into it.
+	///
+	/// This is what makes the server follow the file being worked on (another checkout of the
+	/// same modules, see [`Index::prefer_checkout_of`]) and changes made behind its back (a branch
+	/// switch, a pull). Modules come back from the persistent cache unless their files changed.
+	pub async fn refresh_index(&self) {
+		let _blocker = self.root_setup.acquire(loc!()).await;
+		self.rebuild_index().await;
+	}
+	/// [`refresh_index`](Self::refresh_index) for callers that already hold `root_setup`.
+	pub(crate) async fn rebuild_index(&self) {
+		let started = std::time::Instant::now();
+		self.index.clear();
+		let workspaces = self.workspaces.iter().map(|ws| ws.key().to_owned()).collect::<Vec<_>>();
+		for ws in workspaces {
+			if let Err(err) = self.index.add_root(&ws, Some(self.client.clone())).await {
+				error!("could not add root {}:\n{err}", ws.display());
+			}
+		}
+		// snapshot first: `on_change` needs the documents for itself
+		let open = (self.documents.iter())
+			.map(|document| (document.key().clone(), String::from(&document.rope)))
+			.collect::<Vec<_>>();
+		for (path, text) in open {
+			let Some(uri) = Uri::from_file_path(&path) else {
+				continue;
+			};
+			let document = TextDocumentItem {
+				uri,
+				text: Text::Full(text),
+				version: 0,
+				language: None,
+				old_rope: None,
+				// as when it was opened: that is what loads its modules
+				open: true,
+				// Not diagnosed again: an agent has hundreds of documents open, and this runs
+				// whenever it opens a file of another checkout. They are on its next change.
+				diagnose: false,
+			};
+			_ = self.on_change(document).await.inspect_err(|err| warn!("{err}"));
+		}
+		info!("rebuilt the index in {:?}", started.elapsed());
+	}
 	pub async fn on_change(&self, params: TextDocumentItem) -> anyhow::Result<()> {
 		let split_uri = params.uri.path().as_str().rsplit_once('.');
 		let rope;
@@ -437,7 +496,7 @@ impl Backend {
 				path = uri_to_path(&params.uri)?;
 				let root_path = ok!(self.index.find_root_of(&path), "file not under any root");
 				root = _P(root_path);
-				eager_diagnostics = self.eager_diagnostics(params.open, &rope);
+				eager_diagnostics = params.diagnose && self.eager_diagnostics(params.open, &rope);
 			}
 
 			let _blocker = if params.open {
@@ -454,31 +513,16 @@ impl Backend {
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
-				let mut document = self.documents.get_mut(params.uri.path().as_str()).unwrap();
+				let mut document = self
+					.documents
+					.try_get_mut(params.uri.path().as_str())
+					.expect(format_loc!("deadlock"))
+					.expect(format_loc!("(on_change) did not build document"));
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
-				if eager_diagnostics {
-					let file_path = uri_to_path(&params.uri)?;
-					self.diagnose_python(
-						file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?,
-						slice,
-						params.text.damage_zone(slice, None),
-						&mut document.diagnostics_cache,
-					);
-				} else {
-					document.damage_zone = params.text.damage_zone(slice, document.damage_zone.take());
-				}
+				document.damage_zone = params.text.damage_zone(slice, document.damage_zone.take());
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
 				self.update_xml(root, &params.text, &params.uri, slice, false)?;
-				if eager_diagnostics {
-					let file_path = params.uri.to_file_path().unwrap();
-					let mut diagnostics = vec![];
-					self.diagnose_xml(&file_path, slice, &mut diagnostics);
-					self.documents
-						.get_mut(params.uri.path().as_str())
-						.unwrap()
-						.diagnostics_cache = diagnostics;
-				}
 			}
 			(Some((_, "js")), _) | (_, Some(Language::Javascript)) => {
 				self.on_change_js(&params.text, &params.uri, slice, params.old_rope)?;
@@ -487,22 +531,64 @@ impl Backend {
 		}
 
 		if eager_diagnostics {
-			let client = self.client.clone();
-			let diagnostics = {
-				self.documents
-					.get(params.uri.path().as_str())
-					.unwrap()
-					.diagnostics_cache
-					.clone()
-			};
-			tokio::spawn(async move {
-				client
-					.publish_diagnostics(params.uri, diagnostics, Some(params.version))
-					.await
-			});
+			self.push_diagnostics(params.uri, params.version).await;
 		}
 
 		Ok(())
+	}
+	/// Diagnoses the Python document `path` (the key of [`documents`](Self::documents)) in its
+	/// damage zone and updates its cached diagnostics, which it returns.
+	///
+	/// The document is not held while diagnosing: its shard is shared with other documents,
+	/// which would block opening and editing them meanwhile.
+	pub async fn diagnose_python_document(&self, path: &str, file_path: &Path) -> Option<Vec<Diagnostic>> {
+		let (rope, damage_zone, mut diagnostics) = {
+			let mut document = self.documents.get_mut_blocking(path, loc!()).await?;
+			let cache = core::mem::take(&mut document.diagnostics_cache);
+			(document.rope.clone(), document.damage_zone.take(), cache)
+		};
+		self.diagnose_python(file_path.to_str()?, rope.slice(..), damage_zone, &mut diagnostics);
+		if let Some(mut document) = self.documents.get_mut_blocking(path, loc!()).await {
+			document.diagnostics_cache.clone_from(&diagnostics);
+		}
+		Some(diagnostics)
+	}
+	/// Diagnoses a Python or XML document and publishes the result, for clients that do not
+	/// pull diagnostics.
+	///
+	/// One document at a time: diagnosing blocks a runtime worker, and a burst of them (an
+	/// agent opening hundreds of files) would otherwise occupy every worker, leaving requests
+	/// queued behind all of it.
+	pub async fn push_diagnostics(&self, uri: Uri, version: i32) {
+		let Ok(_turn) = self.diagnostics_turn.acquire().await else {
+			return;
+		};
+		let Some(file_path) = uri.to_file_path() else {
+			return;
+		};
+		let path = uri.path().as_str();
+		let diagnostics = match path.rsplit_once('.') {
+			Some((_, "py")) => {
+				let Some(diagnostics) = self.diagnose_python_document(path, &file_path).await else {
+					return;
+				};
+				diagnostics
+			}
+			Some((_, "xml")) => {
+				let Some(rope) = self.documents.get(path).map(|document| document.rope.clone()) else {
+					return;
+				};
+				let mut diagnostics = vec![];
+				self.diagnose_xml(&file_path, rope.slice(..), &mut diagnostics);
+				if let Some(mut document) = self.documents.get_mut_blocking(path, loc!()).await {
+					document.diagnostics_cache.clone_from(&diagnostics);
+				}
+				diagnostics
+			}
+			_ => return,
+		};
+		let client = self.client.clone();
+		tokio::spawn(async move { client.publish_diagnostics(uri, diagnostics, Some(version)).await });
 	}
 	pub async fn did_save_impl(&self, params: DidSaveTextDocumentParams) -> anyhow::Result<()> {
 		let uri = params.text_document.uri;
@@ -582,7 +668,13 @@ impl Backend {
 		};
 		let ast = ok!(ast, "No AST was parsed");
 		let file_path = uri_to_path(uri)?;
-		self.ast_map.insert(file_path.to_str().ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?.to_string(), ast);
+		self.ast_map.insert(
+			file_path
+				.to_str()
+				.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?
+				.to_string(),
+			ast,
+		);
 		Ok(())
 	}
 	pub fn model_references(&self, path: &Path, model: &ModelName) -> anyhow::Result<Option<Vec<Location>>> {
@@ -602,34 +694,6 @@ impl Backend {
 			Ok(Some(record_locations.take(limit).collect()))
 		}
 	}
-	pub fn record_references(
-		&self,
-		path: &Path,
-		inherit_id: &str,
-		current_module: Option<ModuleName>,
-	) -> anyhow::Result<Option<Vec<Location>>> {
-		let inherit_id = if inherit_id.contains('.') {
-			Cow::from(inherit_id)
-		} else if let Some(current_module) = current_module {
-			Cow::from(format!("{}.{}", _R(current_module), inherit_id))
-		} else {
-			debug!("No current module to resolve the XML ID {inherit_id}");
-			return Ok(None);
-		};
-		let inherit_id = RecordId::from(some!(_G(inherit_id)));
-		let limit = self
-			.workspaces
-			.find_workspace_of(path, |_, ws| ws.references.limit)
-			.unwrap_or_else(|| self.project_config.references_limit.load(Relaxed));
-		let locations = self
-			.index
-			.records
-			.by_inherit_id(&inherit_id)
-			.map(|record| record.location.clone().into())
-			.take(limit);
-		Ok(Some(locations.collect()))
-	}
-
 	/// Checks if renaming the symbol to the new name would conflict with existing symbols.
 	/// Returns an error message if there's a conflict, None otherwise.
 	pub fn check_rename_conflicts(&self, symbol: &RenameableSymbol, new_name: &str) -> Option<String> {
@@ -643,28 +707,28 @@ impl Backend {
 				} else {
 					new_name.to_string()
 				};
-				if let Some(existing_id) = _G(&qualified_new) {
-					if self.index.records.get(&existing_id).is_some() {
-						return Some(format!("XML ID '{}' already exists", qualified_new));
-					}
+				if let Some(existing_id) = _G(&qualified_new)
+					&& self.index.records.get(&existing_id).is_some()
+				{
+					return Some(format!("XML ID '{}' already exists", qualified_new));
 				}
 				None
 			}
 			RenameableSymbol::ModelName(_) => {
 				// Check if the new model name already exists
-				if let Some(new_model) = _G(new_name) {
-					if self.index.models.get(&new_model).is_some() {
-						return Some(format!("Model '{}' already exists", new_name));
-					}
+				if let Some(new_model) = _G(new_name)
+					&& self.index.models.get(&new_model).is_some()
+				{
+					return Some(format!("Model '{}' already exists", new_name));
 				}
 				None
 			}
 			RenameableSymbol::TemplateName(_) => {
 				// Check if the new template name already exists
-				if let Some(new_template) = _G(new_name) {
-					if self.index.templates.get(&new_template).is_some() {
-						return Some(format!("Template '{}' already exists", new_name));
-					}
+				if let Some(new_template) = _G(new_name)
+					&& self.index.templates.get(&new_template).is_some()
+				{
+					return Some(format!("Template '{}' already exists", new_name));
 				}
 				None
 			}
@@ -683,48 +747,33 @@ impl Backend {
 		let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
 
 		match symbol {
-			RenameableSymbol::XmlId { qualified_id, current_module } => {
-				// Get the record definition location
-				let record_id = RecordId::from(some!(_G(qualified_id)));
-				if let Some(record) = self.index.records.get(&record_id) {
-					let def_loc: Location = record.location.clone().into();
-					// For the definition, we only rename the ID part (not the module prefix)
-					// The new name should also be just the ID part if unqualified
-					let new_id_part = if new_name.contains('.') {
-						new_name.split('.').last().unwrap_or(new_name)
-					} else {
-						new_name
-					};
-					changes.entry(def_loc.uri).or_default().push(TextEdit {
-						range: def_loc.range,
+			RenameableSymbol::XmlId {
+				qualified_id,
+				current_module,
+			} => {
+				let qualified = some!(crate::python::qualify_xml_id(qualified_id, *current_module));
+				let (module, _) = some!(qualified.split_once('.'));
+				// the module of an id is where it is defined, a rename cannot change it
+				let new_id_part = new_name.rsplit('.').next().unwrap_or(new_name);
+				let new_qualified = format!("{module}.{new_id_part}");
+				if let Some(definition) = self.xml_id_definition(&qualified) {
+					changes.entry(definition.uri).or_default().push(TextEdit {
+						range: definition.range,
 						new_text: new_id_part.to_string(),
 					});
 				}
-
-				// Get all references (inherit_id references)
-				if let Ok(Some(refs)) = self.record_references(path, qualified_id, *current_module) {
-					for loc in refs {
-						// For references, determine if they use qualified or unqualified form
-						// and update accordingly
-						let new_ref_name = if qualified_id.contains('.') && new_name.contains('.') {
-							new_name.to_string()
-						} else if !qualified_id.contains('.') && !new_name.contains('.') {
-							new_name.to_string()
-						} else if new_name.contains('.') {
-							// new name is qualified, use it directly
-							new_name.to_string()
-						} else if let Some(module) = current_module {
-							// new name is unqualified, qualify it for cross-module refs
-							format!("{}.{}", _R(*module), new_name)
-						} else {
-							new_name.to_string()
-						};
-
-						changes.entry(loc.uri).or_default().push(TextEdit {
-							range: loc.range,
-							new_text: new_ref_name,
-						});
-					}
+				for use_ in self.xml_id_uses(&qualified) {
+					// a use is written either qualified or not, keep it that way
+					let written = use_.range.end.character.saturating_sub(use_.range.start.character);
+					let new_text = if written as usize == qualified.len() {
+						new_qualified.clone()
+					} else {
+						new_id_part.to_string()
+					};
+					changes.entry(use_.uri).or_default().push(TextEdit {
+						range: use_.range,
+						new_text,
+					});
 				}
 			}
 			RenameableSymbol::ModelName(model_name) => {
@@ -793,7 +842,16 @@ impl Backend {
 			completions,
 			diagnostics,
 			xml,
+			index,
 		} = config;
+
+		// The index and its cache are shared by all workspaces.
+		if let Some(index) = index {
+			crate::index::cache::configure(index.cache, index.cache_dir.map(PathBuf::from));
+			if let Some(vendored) = index.vendored {
+				self.index.vendored.store(vendored, Relaxed);
+			}
+		}
 
 		let Some(root) = root else {
 			warn!("TODO: discarding project config for `module`: {:?}", module);
@@ -809,10 +867,10 @@ impl Backend {
 			if let Some(limit) = symbols.and_then(|c| c.limit) {
 				self.project_config.symbols_limit.store(limit, Relaxed);
 			}
-			if let Some(diag_config) = diagnostics {
-				if let Ok(mut guard) = self.project_config.diagnostics.write() {
-					*guard = diag_config;
-				}
+			if let Some(diag_config) = diagnostics
+				&& let Ok(mut guard) = self.project_config.diagnostics.write()
+			{
+				*guard = diag_config;
 			}
 			if let Some(ModuleConfig { roots: Some(roots) }) = module.as_ref() {
 				for root in roots {
@@ -830,10 +888,10 @@ impl Backend {
 		};
 
 		// Update global diagnostics config
-		if let Some(diag_config) = diagnostics {
-			if let Ok(mut guard) = self.project_config.diagnostics.write() {
-				*guard = diag_config;
-			}
+		if let Some(diag_config) = diagnostics
+			&& let Ok(mut guard) = self.project_config.diagnostics.write()
+		{
+			*guard = diag_config;
 		}
 
 		let Some(ModuleConfig { roots: Some(subroots) }) = module else {
@@ -923,7 +981,9 @@ impl Backend {
 					current_path
 				));
 				// Use type_display for proper formatting, fall back to debug format
-				let display = self.index.type_display(type_id)
+				let display = self
+					.index
+					.type_display(type_id)
 					.unwrap_or_else(|| format!("{type_id:?}").replacen("Text::", "", 1));
 				Ok(Some(display))
 			}
@@ -1187,7 +1247,7 @@ impl Index {
 		rope: RopeSlice<'_>,
 		items: &mut MaxVec<CompletionItem>,
 	) -> anyhow::Result<()> {
-		use crate::analyze::{EnvAttrKind, ENV_ATTRIBUTES};
+		use crate::analyze::{ENV_ATTRIBUTES, EnvAttrKind};
 
 		if !items.has_space() {
 			return Ok(());
@@ -1559,10 +1619,7 @@ impl Index {
 	}
 
 	/// Build a CallHierarchyItem for a callable (method or function).
-	pub fn build_call_hierarchy_item(
-		&self,
-		callable: &crate::call_graph::CallableId,
-	) -> Option<CallHierarchyItem> {
+	pub fn build_call_hierarchy_item(&self, callable: &crate::call_graph::CallableId) -> Option<CallHierarchyItem> {
 		use crate::call_graph::CallableId;
 
 		match callable {
@@ -1574,10 +1631,7 @@ impl Index {
 				let method_info = entry.methods.as_ref()?.get(&method_key)?;
 
 				// Get the first active location
-				let location = method_info
-					.locations
-					.iter()
-					.find(|loc| loc.active)?;
+				let location = method_info.locations.iter().find(|loc| loc.active)?;
 
 				let uri: Uri = format!("file://{}", location.path).parse().ok()?;
 

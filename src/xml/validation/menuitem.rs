@@ -10,7 +10,7 @@
 
 use roxmltree::Node;
 
-use super::{attribute_value_range, node_tag_range, ValidationContext};
+use super::{ValidationContext, attribute_value_range, node_tag_range};
 use crate::xml::diagnostic_codes::XmlDiagnosticCode;
 
 /// Validate a `<menuitem>` element.
@@ -33,10 +33,10 @@ fn validate_menuitem_inner(ctx: &mut ValidationContext<'_>, node: &Node, is_subm
 		match attr.name() {
 			"id" => {}
 			"sequence" => {
-				if attr.value().parse::<i64>().is_err() {
-					if let Some(range) = attribute_value_range(node, "sequence") {
-						ctx.add_diagnostic(XmlDiagnosticCode::MenuitemInvalidSequence, range);
-					}
+				if attr.value().parse::<i64>().is_err()
+					&& let Some(range) = attribute_value_range(node, "sequence")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::MenuitemInvalidSequence, range);
 				}
 			}
 			"groups" => {
@@ -59,14 +59,15 @@ fn validate_menuitem_inner(ctx: &mut ValidationContext<'_>, node: &Node, is_subm
 				}
 				// Validate action reference exists
 				let action = attr.value();
-				if !action.is_empty() && !ctx.record_exists(action) {
-					if let Some(range) = attribute_value_range(node, "action") {
-						ctx.add_diagnostic_with_message(
-							XmlDiagnosticCode::MenuitemActionNotFound,
-							range,
-							&format!("Action '{}' not found", ctx.qualify_xmlid(action)),
-						);
-					}
+				if !action.is_empty()
+					&& !ctx.record_exists(action)
+					&& let Some(range) = attribute_value_range(node, "action")
+				{
+					ctx.add_diagnostic_with_message(
+						XmlDiagnosticCode::MenuitemActionNotFound,
+						range,
+						&format!("Action '{}' not found", ctx.qualify_xmlid(action)),
+					);
 				}
 			}
 			"parent" => {
@@ -78,23 +79,24 @@ fn validate_menuitem_inner(ctx: &mut ValidationContext<'_>, node: &Node, is_subm
 				} else {
 					// Validate parent reference exists
 					let parent = attr.value();
-					if !parent.is_empty() && !ctx.record_exists(parent) {
-						if let Some(range) = attribute_value_range(node, "parent") {
-							ctx.add_diagnostic_with_message(
-								XmlDiagnosticCode::MenuitemParentNotFound,
-								range,
-								&format!("Parent menu '{}' not found", ctx.qualify_xmlid(parent)),
-							);
-						}
+					if !parent.is_empty()
+						&& !ctx.record_exists(parent)
+						&& let Some(range) = attribute_value_range(node, "parent")
+					{
+						ctx.add_diagnostic_with_message(
+							XmlDiagnosticCode::MenuitemParentNotFound,
+							range,
+							&format!("Parent menu '{}' not found", ctx.qualify_xmlid(parent)),
+						);
 					}
 				}
 			}
 			"web_icon" => {
 				// web_icon is not allowed when parent is specified or in submenus
-				if has_parent || is_submenu {
-					if let Some(range) = super::attribute_name_range(node, "web_icon") {
-						ctx.add_diagnostic(XmlDiagnosticCode::MenuitemSubmenuWebIconForbidden, range);
-					}
+				if (has_parent || is_submenu)
+					&& let Some(range) = super::attribute_name_range(node, "web_icon")
+				{
+					ctx.add_diagnostic(XmlDiagnosticCode::MenuitemSubmenuWebIconForbidden, range);
 				}
 			}
 			"web_icon_data" => {}

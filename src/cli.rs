@@ -34,6 +34,9 @@ pub enum Command {
 	SelfUpdate {
 		nightly: bool,
 	},
+	Cache {
+		clear: bool,
+	},
 }
 
 #[derive(Default, Clone, Copy)]
@@ -60,6 +63,14 @@ pub fn parse_args<'r>(mut args: &[&'r str]) -> Args<'r> {
 			["self-update", rest @ ..] => {
 				args = rest;
 				out.command = Command::SelfUpdate { nightly: false };
+			}
+			["cache", "clear", rest @ ..] => {
+				args = rest;
+				out.command = Command::Cache { clear: true };
+			}
+			["cache", rest @ ..] => {
+				args = rest;
+				out.command = Command::Cache { clear: false };
 			}
 			["-h" | "--help", ..] => {
 				if print_usage().is_err() {
@@ -137,6 +148,51 @@ fn print_usage() -> anyhow::Result<()> {
 	Ok(())
 }
 
+/// Reports on, or clears, the persistent index cache.
+fn cache(clear: bool) {
+	use odoo_lsp::index::cache;
+
+	// honor the project configuration of the current directory, like the server would
+	let config = [".odoo_lsp", ".odoo_lsp.json"].iter().find_map(|file| {
+		let config = serde_json::from_slice::<Config>(&std::fs::read(file).ok()?).ok()?;
+		config.index
+	});
+	if let Some(false) = config.as_ref().and_then(|index| index.cache) {
+		println!("The index cache is disabled by `index.cache` in the project configuration.");
+		return;
+	}
+	let configured = config.and_then(|index| index.cache_dir).map(std::path::PathBuf::from);
+	let Some(location) = configured.or_else(cache::default_location) else {
+		println!("Could not determine where the index cache lives.");
+		return;
+	};
+	if clear {
+		match cache::clear(&location) {
+			Ok(()) => println!("Cleared {}", location.display()),
+			Err(err) => {
+				eprintln!("Could not clear {}: {err}", location.display());
+				exit(1);
+			}
+		}
+		return;
+	}
+	let (mut builds, mut parts, mut bytes) = (0, 0u64, 0u64);
+	for build in std::fs::read_dir(&location).into_iter().flatten().flatten() {
+		builds += 1;
+		for blob in std::fs::read_dir(build.path()).into_iter().flatten().flatten() {
+			if blob.path().extension().is_some_and(|ext| ext == "bin") {
+				parts += 1;
+				bytes += blob.metadata().map_or(0, |meta| meta.len());
+			}
+		}
+	}
+	println!("{}", location.display());
+	println!(
+		"{parts} cached module parts (core, JS, tests) from {builds} version(s) of the indexer, {:.1} MiB",
+		bytes as f64 / (1 << 20) as f64
+	);
+}
+
 /// Returns true if a CLI handler has been invoked.
 pub async fn run(args: Args<'_>) -> bool {
 	match args.command {
@@ -154,6 +210,7 @@ pub async fn run(args: Args<'_>) -> bool {
 					.inspect_err(|err| eprintln!("{} tsconfig failed: {err}", loc!()));
 			}
 		}
+		Command::Cache { clear } => cache(clear),
 		#[cfg(feature = "self-update")]
 		Command::SelfUpdate { nightly } => {
 			_ = tokio::task::spawn_blocking(move || self_update(nightly))
@@ -326,6 +383,7 @@ fn init(addons_path: &[&str], output: Option<&str>) -> anyhow::Result<()> {
 		completions: Some(CompletionsConfig { limit: Some(200) }),
 		diagnostics: None,
 		xml: None,
+		index: None,
 	};
 	let output = output.unwrap_or(".odoo_lsp");
 	if output == "-" {
@@ -427,6 +485,18 @@ mod tests {
 		assert_eq!(args.addons_path, vec!["foo"]);
 		assert_eq!(args.threads, Some(8));
 		assert!(matches!(args.log_format, LogFormat::Json));
+	}
+
+	#[test]
+	fn parse_args_cache() {
+		assert!(matches!(
+			parse_args(&["cache"]).command,
+			Command::Cache { clear: false }
+		));
+		assert!(matches!(
+			parse_args(&["cache", "clear"]).command,
+			Command::Cache { clear: true }
+		));
 	}
 
 	#[test]

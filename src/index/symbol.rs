@@ -232,3 +232,44 @@ impl super::Interner {
 		})
 	}
 }
+
+impl<T> serde::Serialize for Symbol<T> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		super::cache::serialize_spur(self.inner, serializer)
+	}
+}
+
+impl<'de, T> serde::Deserialize<'de> for Symbol<T> {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		super::cache::deserialize_spur(deserializer).map(Self::from)
+	}
+}
+
+impl serde::Serialize for PathSymbol {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		use serde::ser::SerializeTuple;
+		struct Interned(Spur);
+		impl serde::Serialize for Interned {
+			fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+				super::cache::serialize_spur(self.0, serializer)
+			}
+		}
+		let mut tuple = serializer.serialize_tuple(2)?;
+		tuple.serialize_element(&Interned(self.0))?;
+		tuple.serialize_element(&Interned(self.1))?;
+		tuple.end()
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for PathSymbol {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		struct Interned(Spur);
+		impl<'de> serde::Deserialize<'de> for Interned {
+			fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+				super::cache::deserialize_spur(deserializer).map(Interned)
+			}
+		}
+		let (root, path) = <(Interned, Interned) as serde::Deserialize>::deserialize(deserializer)?;
+		Ok(PathSymbol(root.0, path.0))
+	}
+}

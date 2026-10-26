@@ -12,13 +12,27 @@ use qp_trie::Trie;
 use smart_default::SmartDefault;
 use strum::{AsRefStr, EnumIter, EnumString, IntoStaticStr, VariantNames};
 
+use crate::ImStr;
 use crate::index::ModuleName;
 use crate::model::TrackedMinLoc;
 use crate::prelude::*;
-use crate::ImStr;
 
 /// HTTP route type as specified in `type=` parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumString, AsRefStr, IntoStaticStr, EnumIter, VariantNames)]
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	Default,
+	EnumString,
+	AsRefStr,
+	IntoStaticStr,
+	EnumIter,
+	VariantNames,
+	serde::Serialize,
+	serde::Deserialize,
+)]
 #[strum(serialize_all = "lowercase")]
 pub enum RouteType {
 	/// Standard HTTP route returning HTML/text/binary responses.
@@ -36,7 +50,21 @@ impl RouteType {
 }
 
 /// Authentication type for routes as specified in `auth=` parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, EnumString, AsRefStr, IntoStaticStr, EnumIter, VariantNames)]
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	Default,
+	EnumString,
+	AsRefStr,
+	IntoStaticStr,
+	EnumIter,
+	VariantNames,
+	serde::Serialize,
+	serde::Deserialize,
+)]
 #[strum(serialize_all = "lowercase")]
 pub enum AuthType {
 	/// User must be authenticated. Request runs with user's rights.
@@ -58,7 +86,21 @@ impl AuthType {
 }
 
 /// HTTP methods that can be specified in `methods=` parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, AsRefStr, IntoStaticStr, EnumIter, VariantNames)]
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	Hash,
+	EnumString,
+	AsRefStr,
+	IntoStaticStr,
+	EnumIter,
+	VariantNames,
+	serde::Serialize,
+	serde::Deserialize,
+)]
 #[strum(serialize_all = "UPPERCASE", ascii_case_insensitive)]
 pub enum HttpMethod {
 	Get,
@@ -86,7 +128,7 @@ impl HttpMethod {
 /// - `<model("res.partner"):partner>` - Odoo model converter
 /// - `<models("product.template"):products>` - multiple models converter
 /// - `<any(css,js):ext>` - any of specific values
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RouteConverter {
 	/// Default string converter.
 	String,
@@ -123,7 +165,7 @@ impl RouteConverter {
 }
 
 /// A URL parameter extracted from route path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RouteParam {
 	/// Parameter name as it appears in the URL and method signature.
 	pub name: ImStr,
@@ -134,7 +176,7 @@ pub struct RouteParam {
 }
 
 /// Whether readonly is static or dynamic (callback function).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ReadonlyValue {
 	/// Static boolean value.
 	Static(bool),
@@ -156,7 +198,7 @@ pub struct ControllerClass {
 }
 
 /// A controller route definition extracted from `@http.route()` decorator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ControllerRoute {
 	/// Primary route path (first path if multiple defined).
 	pub path: ImStr,
@@ -221,6 +263,16 @@ pub struct RouteIndex {
 }
 
 impl RouteIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+		self.by_module.clear();
+		self.by_controller.clear();
+		self.controllers.clear();
+		if let Ok(mut by_prefix) = self.by_prefix.write() {
+			*by_prefix = Default::default();
+		}
+	}
 	/// Insert a new route into the index.
 	pub fn insert(&self, route: ControllerRoute) {
 		let path_key: RoutePath = _I(&route.path).into();
@@ -307,10 +359,18 @@ impl RouteIndex {
 		for key in to_remove {
 			if let Some((_, route)) = self.inner.remove(&key) {
 				// Clean up secondary indexes
-				if let Some(mut paths) = self.by_module.get_mut(&route.module) {
+				if let Some(mut paths) = self
+					.by_module
+					.try_get_mut(&route.module)
+					.expect(format_loc!("deadlock"))
+				{
 					paths.remove(&key);
 				}
-				if let Some(mut paths) = self.by_controller.get_mut(&route.controller_class) {
+				if let Some(mut paths) = self
+					.by_controller
+					.try_get_mut(&route.controller_class)
+					.expect(format_loc!("deadlock"))
+				{
 					paths.remove(&key);
 				}
 				// Note: We don't clean up by_prefix here for efficiency
@@ -369,7 +429,7 @@ pub fn parse_url_params(path: &str) -> Vec<RouteParam> {
 			let mut depth = 1;
 
 			// Find matching '>' handling nested parentheses
-			while let Some((j, ch)) = chars.next() {
+			for (j, ch) in chars.by_ref() {
 				match ch {
 					'<' => depth += 1,
 					'>' => {

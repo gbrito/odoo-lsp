@@ -17,7 +17,7 @@ use tower_lsp_server::ls_types::{Diagnostic, NumberOrString};
 use crate::backend::Backend;
 use crate::config::DiagnosticsConfig;
 use crate::index::ModuleName;
-use crate::utils::{rope_conv, ByteOffset};
+use crate::utils::{ByteOffset, rope_conv};
 use crate::xml::diagnostic_codes::XmlDiagnosticCode;
 
 pub use act_window::validate_act_window;

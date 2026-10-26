@@ -23,6 +23,8 @@ use std::collections::HashMap;
 mod completions;
 mod diagnostics;
 mod inlay_hints;
+mod references;
+pub(crate) use references::{PropertyUse, qualify_xml_id};
 mod semantic_tokens;
 mod symbols;
 
@@ -139,11 +141,13 @@ query! {
   (#eq? @_api "api")
   (#eq? @_depends "depends"))
 
+// One match per method: quantifying the decorated methods of a class made matching exponential
+// in their number, minutes for a test class with a couple dozen `@users(..)`.
 (class_definition
   (block
     (decorated_definition
-      (decorator (_) @_)
-      (function_definition) @SCOPE)*)
+      . (decorator (_) @_)
+      (function_definition) @SCOPE))
   (#not-match? @_ "^api.depends"))
 
 // any *.get_param(..)/*.set_param(..) call is assumed to target ir.config_parameter,
@@ -178,20 +182,6 @@ query! {
   name: (aliased_import
     name: (dotted_name) @IMPORT_NAME
     alias: (identifier) @IMPORT_ALIAS))
-}
-
-#[rustfmt::skip]
-query! {
-	ModuleFunction(FuncName, FuncBody);
-
-(module
-  (function_definition
-    name: (identifier) @FUNC_NAME) @FUNC_BODY)
-
-(module
-  (decorated_definition
-    (function_definition
-      name: (identifier) @FUNC_NAME)) @FUNC_BODY)
 }
 
 /// Field descriptors that we are interested in providing support.
@@ -418,6 +408,11 @@ impl Backend {
 		use crate::index::index_functions;
 		use crate::model::Function;
 
+		// another copy of this module is the one in use: keep this one out of the index
+		if self.index.is_shadowed(path) {
+			return Ok(());
+		}
+
 		let text = match text {
 			Text::Full(text) => Cow::from(text),
 			// TODO: Limit range of possible updates based on delta
@@ -481,7 +476,8 @@ impl Backend {
 		_ = {
 			let mut document = self
 				.documents
-				.get_mut(uri.path().as_str())
+				.try_get_mut(uri.path().as_str())
+				.expect(format_loc!("deadlock"))
 				.ok_or_else(|| errloc!("(did_save) did not build document"))?;
 			zone = document.damage_zone.take();
 			let rope = document.rope.clone();
@@ -492,7 +488,11 @@ impl Backend {
 		if zone.is_some() {
 			debug!("diagnostics");
 			{
-				let mut document = self.documents.get_mut(uri.path().as_str()).unwrap();
+				let mut document = self
+					.documents
+					.try_get_mut(uri.path().as_str())
+					.expect(format_loc!("deadlock"))
+					.expect(format_loc!("(did_save) did not build document"));
 				let rope = document.rope.clone();
 				let file_path = uri_to_path(&uri)?;
 				self.diagnose_python(
@@ -584,7 +584,9 @@ impl Backend {
 		let model;
 		if let Some(local_model) = match_.nodes_for_capture_index(PyCompletions::MappedTarget as _).next() {
 			// Try to resolve the model from the target expression
-			if let Some(model_) = (self.index).model_of_range(root, local_model.byte_range().map_unit(ByteOffset), contents) {
+			if let Some(model_) =
+				(self.index).model_of_range(root, local_model.byte_range().map_unit(ByteOffset), contents)
+			{
 				model = _R(model_);
 			} else if let Some(this_model) = &this_model {
 				// Fall back to this_model if we can't resolve the target
@@ -628,6 +630,127 @@ impl Backend {
 			single_field,
 			range: range.map_unit(ByteOffset),
 		})
+	}
+	/// The field named at `offset` by `capture`, a [`PyCompletions::Mapped`] string or the
+	/// keyword of a [`PyCompletions::FieldDescriptor`] (`compute=`, `related=`, `domain=`..),
+	/// and the model it belongs to, resolved the way go-to-definition does.
+	pub(crate) fn property_at(
+		&self,
+		root_node: Node,
+		match_: &QueryMatch,
+		capture: &QueryCapture,
+		offset: usize,
+		this_model: Option<&str>,
+		contents: &str,
+	) -> Option<(String, Spur)> {
+		use FieldDescriptors as FD;
+		let range = capture.node.byte_range();
+		let root = top_level_stmt(root_node, range.end)?;
+		let resolve = |mapped: Mapped| {
+			let mut needle = mapped.needle;
+			let mut model = _I(mapped.model);
+			if !mapped.single_field {
+				self.index.models.resolve_mapped(&mut model, &mut needle, None).ok()?;
+			}
+			Some((needle.to_string(), model))
+		};
+		match PyCompletions::from(capture.index)? {
+			PyCompletions::Mapped => {
+				if range.contains_end(offset) {
+					let mapped =
+						self.gather_mapped(root, match_, Some(offset), range, this_model, contents, false, None)?;
+					resolve(mapped)
+				} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
+					&& Backend::is_commandlist(cmdlist, offset)
+				{
+					let (needle, _, model) =
+						self.gather_commandlist(cmdlist, root, match_, offset, range, this_model, contents, false)?;
+					Some((needle.to_string(), model))
+				} else {
+					None
+				}
+			}
+			PyCompletions::FieldDescriptor => {
+				let desc_value = python_next_named_sibling(capture.node)?;
+				if !desc_value.byte_range().contains_end(offset) {
+					return None;
+				}
+				match FD::from_str(&contents[range]).ok()? {
+					descriptor @ (FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName) => {
+						let single_field = !matches!(descriptor, FD::Related);
+						let mapped_model = if matches!(descriptor, FD::InverseName) {
+							extract_comodel_name(match_.captures, contents)
+								.map(|comodel_name| &contents[comodel_name.byte_range().shrink(1)])
+						} else {
+							this_model
+						};
+						let mapped = self.gather_mapped(
+							root,
+							match_,
+							Some(offset),
+							desc_value.byte_range(),
+							mapped_model,
+							contents,
+							false,
+							Some(single_field),
+						)?;
+						resolve(mapped)
+					}
+					FD::Domain => {
+						let comodel_name = extract_comodel_name(match_.captures, contents)
+							.map(|comodel| &contents[comodel.byte_range().shrink(1)]);
+						let mut domain_node = desc_value;
+						if domain_node.kind() == "lambda" {
+							domain_node = domain_node.child_by_field_name("body")?;
+						}
+						if domain_node.kind() != "list" {
+							return None;
+						}
+						// find the domain leaf whose field name contains the cursor, descending into
+						// sub-domains (`any`/`not any`) which resolve against the related comodel
+						// [("age", ">", 42), ("child_ids", "any", [("name", "=", "John")])]
+						//    ^ this one                               ^ or this one
+						let nested = comodel_name.and_then(|comodel| {
+							self.find_domain_completion_context_full(
+								domain_node,
+								offset,
+								comodel,
+								contents,
+								0,
+								crate::domain::DEFAULT_MAX_DOMAIN_DEPTH,
+							)
+						});
+						let (field, field_model) = match nested {
+							Some(completions::DomainCompletionContext::Field { model, node }) => (node, Some(model)),
+							_ => {
+								let field = domain_node.named_children(&mut domain_node.walk()).find_map(|leaf| {
+									if leaf.kind() != "tuple" {
+										return None;
+									}
+									let field = leaf.python_nth_named_child::<0>()?;
+									field.byte_range().contains(&offset).then_some(field)
+								});
+								(field?, comodel_name.map(String::from))
+							}
+						};
+						// same as PyCompletions::Mapped, but resolved against the comodel
+						let mapped = self.gather_mapped(
+							root,
+							match_,
+							Some(offset),
+							field.byte_range(),
+							field_model.as_deref(),
+							contents,
+							false,
+							None,
+						)?;
+						resolve(mapped)
+					}
+					_ => None,
+				}
+			}
+			_ => None,
+		}
 	}
 	#[instrument(skip_all)]
 	pub fn python_jump_def(
@@ -707,41 +830,10 @@ impl Backend {
 						}
 					}
 					Some(PyCompletions::Mapped) => {
-						if range.contains_end(offset) {
-							let root = some!(top_level_stmt(root_node, range.end));
-							if let Some(mapped) = self.gather_mapped(
-								root,
-								match_,
-								Some(offset),
-								range.clone(),
-								this_model.inner,
-								&contents,
-								false,
-								None,
-							) {
-								let mut needle = mapped.needle;
-								let mut model = _I(mapped.model);
-								if !mapped.single_field {
-									some!(self.index.models.resolve_mapped(&mut model, &mut needle, None).ok());
-								}
-								let model = _R(model);
-								return self.index.jump_def_property_name(needle, model);
-							}
-						} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
-							&& Backend::is_commandlist(cmdlist, offset)
+						if let Some((needle, model)) =
+							self.property_at(root_node, match_, capture, offset, this_model.inner, &contents)
 						{
-							let root = some!(top_level_stmt(root_node, range.end));
-							let (needle, _, model) = some!(self.gather_commandlist(
-								cmdlist,
-								root,
-								match_,
-								offset,
-								range,
-								this_model.inner,
-								&contents,
-								false,
-							));
-							return self.index.jump_def_property_name(needle, _R(model));
+							return self.index.jump_def_property_name(&needle, _R(model));
 						}
 					}
 					Some(PyCompletions::FieldDescriptor) => {
@@ -762,37 +854,16 @@ impl Backend {
 								let slice = Cow::from(slice);
 								return self.index.jump_def_model(&slice);
 							}
-							Ok(
-								descriptor @ (FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName),
-							) => {
-								let single_field = !matches!(descriptor, FD::Related);
-								let mapped_model = if matches!(descriptor, FD::InverseName) {
-									extract_comodel_name(match_.captures, &contents)
-										.map(|comodel_name| &contents[comodel_name.byte_range().shrink(1)])
-								} else {
-									this_model.inner
-								};
-								let root = some!(top_level_stmt(root_node, range.end));
-								// same as PyCompletions::Mapped
-								let Some(mapped) = self.gather_mapped(
-									root,
+							Ok(FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName | FD::Domain) => {
+								let (needle, model) = some!(self.property_at(
+									root_node,
 									match_,
-									Some(offset),
-									desc_value.byte_range(),
-									mapped_model,
-									&contents,
-									false,
-									Some(single_field),
-								) else {
-									break;
-								};
-								let mut needle = mapped.needle;
-								let mut model = _I(mapped.model);
-								if !mapped.single_field {
-									some!(self.index.models.resolve_mapped(&mut model, &mut needle, None).ok());
-								}
-								let model = _R(model);
-								return self.index.jump_def_property_name(needle, model);
+									capture,
+									offset,
+									this_model.inner,
+									&contents
+								));
+								return self.index.jump_def_property_name(&needle, _R(model));
 							}
 							Ok(FD::Groups) => {
 								let range = desc_value.byte_range().shrink(1);
@@ -807,68 +878,15 @@ impl Backend {
 								let slice = Cow::from(ok!(rope.try_slice(range)));
 								return self.index.jump_def_config_parameter(&slice);
 							}
-							Ok(FD::Domain) => {
-								let comodel_name = extract_comodel_name(match_.captures, &contents)
-									.map(|comodel| &contents[comodel.byte_range().shrink(1)]);
-								let mut domain_node = desc_value;
-								if domain_node.kind() == "lambda" {
-									domain_node = some!(domain_node.child_by_field_name("body"));
-								}
-								if domain_node.kind() != "list" {
-									return Ok(None);
-								}
-								// find the domain leaf whose field name contains the cursor, descending into
-								// sub-domains (`any`/`not any`) which resolve against the related comodel
-								// [("age", ">", 42), ("child_ids", "any", [("name", "=", "John")])]
-								//    ^ this one                               ^ or this one
-								let nested = comodel_name.and_then(|comodel| {
-									self.find_domain_completion_context_full(
-										domain_node,
-										offset,
-										comodel,
-										&contents,
-										0,
-										crate::domain::DEFAULT_MAX_DOMAIN_DEPTH,
-									)
-								});
-								let (field, field_model) = match nested {
-									Some(completions::DomainCompletionContext::Field { model, node }) => (node, Some(model)),
-									_ => {
-										let field = domain_node.named_children(&mut domain_node.walk()).find_map(|leaf| {
-											if leaf.kind() != "tuple" {
-												return None;
-											}
-											let field = leaf.python_nth_named_child::<0>()?;
-											field.byte_range().contains(&offset).then_some(field)
-										});
-										(some!(field), comodel_name.map(String::from))
-									}
-								};
-								let root = some!(top_level_stmt(root_node, range.end));
-								// same as PyCompletions::Mapped, but resolved against the comodel
-								let Some(mapped) = self.gather_mapped(
-									root,
-									match_,
-									Some(offset),
-									field.byte_range(),
-									field_model.as_deref(),
-									&contents,
-									false,
-									None,
-								) else {
-									break;
-								};
-								let mut needle = mapped.needle;
-								let mut model = _I(mapped.model);
-								if !mapped.single_field {
-									some!(self.index.models.resolve_mapped(&mut model, &mut needle, None).ok());
-								}
-								return self.index.jump_def_property_name(needle, _R(model));
-							}
 							Ok(FD::Definition) => {
 								// Go to definition for Properties definition path
 								// Format: "many2one_field.properties_definition_field"
-								return self.goto_def_properties_definition(desc_value, offset, this_model.inner, &contents);
+								return self.goto_def_properties_definition(
+									desc_value,
+									offset,
+									this_model.inner,
+									&contents,
+								);
 							}
 							Err(_) => {}
 						}
@@ -898,14 +916,13 @@ impl Backend {
 
 		let root = some!(top_level_stmt(root_node, offset));
 		// First check if the cursor is on an attribute of Type::Env
-		if let Some((lhs, attr, _range)) = Self::attribute_node_at_offset(offset, root, &contents) {
-			if let Some((tid, _scope)) =
-				self.index.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
-			{
-				if matches!(type_cache().resolve(tid), Type::Env) {
-					return self.index.jump_def_env_attribute(attr);
-				}
-			}
+		if let Some((lhs, attr, _range)) = Self::attribute_node_at_offset(offset, root, &contents)
+			&& let Some((tid, _scope)) =
+				self.index
+					.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
+			&& matches!(type_cache().resolve(tid), Type::Env)
+		{
+			return self.index.jump_def_env_attribute(attr);
 		}
 
 		let (model, prop, _) = some!(self.attribute_at_offset(offset, root, &contents));
@@ -964,13 +981,12 @@ impl Backend {
 			}
 
 			// Extract the comodel and location before dropping the lock
-			let comodel = match &m2o_field_entry.kind {
+			match &m2o_field_entry.kind {
 				FieldKind::Relational(comodel) => *comodel,
 				FieldKind::Value | FieldKind::Related(_) => {
 					return Ok(None);
 				}
-			};
-			comodel
+			}
 		};
 		// Lock is now released
 
@@ -1047,7 +1063,8 @@ impl Backend {
 		let comodel_name = _R(comodel);
 		let propdef_range = (range.start + dot_pos + 1..range.end).map_unit(ByteOffset);
 		let lsp_range = rope_conv(propdef_range, rope);
-		self.index.hover_property_name(propdef_field, comodel_name, Some(lsp_range))
+		self.index
+			.hover_property_name(propdef_field, comodel_name, Some(lsp_range))
 	}
 
 	/// Resolves the attribute and the object's model at the cursor offset
@@ -1188,7 +1205,7 @@ impl Backend {
 							determine_csv_xmlid_subgroup(&mut ref_, (slice, range.clone()), offset);
 							(slice, _) = some!(ref_);
 						}
-						return self.record_references(&path, slice, current_module);
+						return self.xml_id_references(&path, slice, current_module);
 					}
 					Some(PyCompletions::Model) => {
 						let range = capture.node.byte_range();
@@ -1219,7 +1236,6 @@ impl Backend {
 							continue;
 						};
 						let descriptor = &contents[range];
-						// TODO: related, when field inheritance is implemented
 						if !desc_value.byte_range().contains_end(offset) {
 							continue;
 						};
@@ -1232,19 +1248,31 @@ impl Backend {
 								let slice = some!(_G(slice));
 								return self.model_references(&path, &slice.into());
 							}
-							Ok(FD::Compute | FD::Search | FD::Inverse) => {
-								let range = desc_value.byte_range().shrink(1);
-								let model = some!(this_model.inner.as_ref());
-								let prop = &contents[range];
-								return self.index.method_references(prop, model);
+							Ok(FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName | FD::Domain) => {
+								let (needle, model) = some!(self.property_at(
+									root_node,
+									match_,
+									capture,
+									offset,
+									this_model.inner,
+									&contents
+								));
+								return self.property_references(&path, _R(model), &needle);
 							}
-							Ok(FD::InverseName) => return Ok(None),
+							Ok(FD::Groups) => {
+								let range = desc_value.byte_range().shrink(1);
+								let value = Cow::from(ok!(rope.try_slice(range.clone())));
+								let mut ref_ = None;
+								determine_csv_xmlid_subgroup(&mut ref_, (&value, range), offset);
+								let (needle, _) = some!(ref_);
+								return self.xml_id_references(&path, needle, current_module);
+							}
 							Ok(FD::ConfigParameter) => {
 								let range = desc_value.byte_range().shrink(1);
 								let slice = Cow::from(ok!(rope.try_slice(range)));
 								return self.index.config_parameter_references(&slice);
 							}
-							Ok(FD::Domain | FD::Related | FD::Groups | FD::Definition) | Err(_) => {}
+							Ok(FD::Definition) | Err(_) => {}
 						}
 
 						return Ok(None);
@@ -1254,11 +1282,17 @@ impl Backend {
 						let slice = Cow::from(ok!(rope.try_slice(range)));
 						return self.index.config_parameter_references(&slice);
 					}
+					Some(PyCompletions::Mapped) => {
+						if let Some((needle, model)) =
+							self.property_at(root_node, match_, capture, offset, this_model.inner, &contents)
+						{
+							return self.property_references(&path, _R(model), &needle);
+						}
+					}
 					Some(PyCompletions::Request)
 					| Some(PyCompletions::XmlId)
 					| Some(PyCompletions::ForXmlId)
 					| Some(PyCompletions::HasGroups)
-					| Some(PyCompletions::Mapped)
 					| Some(PyCompletions::MappedTarget)
 					| Some(PyCompletions::Depends)
 					| Some(PyCompletions::Prop)
@@ -1272,8 +1306,12 @@ impl Backend {
 		}
 
 		let root = some!(top_level_stmt(root_node, offset));
-		let (model, prop, _) = some!(self.attribute_at_offset(offset, root, &contents));
-		self.index.method_references(prop, model)
+		if let Some((model, prop, _)) = self.attribute_at_offset(offset, root, &contents) {
+			return self.property_references(&path, model, prop);
+		}
+		// the name of a field or method where it is defined
+		let (model, prop) = some!(self.property_defined_at(offset, root, &contents));
+		self.property_references(&path, &model, prop)
 	}
 
 	/// Prepares a rename operation by identifying the symbol at the cursor position.
@@ -1418,15 +1456,10 @@ impl Backend {
 		while let Some(match_) = matches.next() {
 			for capture in match_.captures {
 				let range = capture.node.byte_range();
-				if let Some(PyCompletions::Model) = PyCompletions::from(capture.index) {
-					if range.end < offset {
-						this_model.tag_model(
-							capture.node,
-							match_,
-							ast.root_node().byte_range(),
-							&contents,
-						);
-					}
+				if let Some(PyCompletions::Model) = PyCompletions::from(capture.index)
+					&& range.end < offset
+				{
+					this_model.tag_model(capture.node, match_, ast.root_node().byte_range(), &contents);
 				}
 			}
 		}
@@ -1444,7 +1477,9 @@ impl Backend {
 					if let Some(name_node) = name_node {
 						let name_range = name_node.byte_range();
 						// Check if cursor is on or near the function name
-						if name_range.contains(&offset) || node.byte_range().start <= offset && offset <= name_range.end + 10 {
+						if name_range.contains(&offset)
+							|| node.byte_range().start <= offset && offset <= name_range.end + 10
+						{
 							let method_name = &contents[name_range.clone()];
 							let lsp_range = span_conv(name_node.range());
 
@@ -1482,7 +1517,9 @@ impl Backend {
 				}
 				"call" => {
 					// Cursor is on a call expression - try to resolve the callee
-					let func_node = node.child_by_field_name("function").or_else(|| node.named_child(0));
+					let func_node = node
+						.child_by_field_name("function")
+						.or_else(|| node.python_nth_named_child::<0>());
 					if let Some(func_node) = func_node {
 						if func_node.kind() == "attribute" {
 							// Method call: obj.method()
@@ -1495,21 +1532,21 @@ impl Backend {
 									// Try to resolve the object's type to get the model
 									let obj_node = func_node.child_by_field_name("object");
 									if let Some(_obj_node) = obj_node {
-									// Use the current model context as fallback
-									if let Some(model) = this_model.inner {
-										let callable = CallableId::method(model, method_name);
-										let item = CallHierarchyItem {
-											name: method_name.to_string(),
-											kind: SymbolKind::METHOD,
-											tags: None,
-											detail: Some(model.to_string()),
-											uri: uri.clone(),
-											range: span_conv(node.range()),
-											selection_range: span_conv(method_node.range()),
-											data: serde_json::to_value(CallHierarchyData { callable }).ok(),
-										};
-										return Ok(Some(vec![item]));
-									}
+										// Use the current model context as fallback
+										if let Some(model) = this_model.inner {
+											let callable = CallableId::method(model, method_name);
+											let item = CallHierarchyItem {
+												name: method_name.to_string(),
+												kind: SymbolKind::METHOD,
+												tags: None,
+												detail: Some(model.to_string()),
+												uri: uri.clone(),
+												range: span_conv(node.range()),
+												selection_range: span_conv(method_node.range()),
+												data: serde_json::to_value(CallHierarchyData { callable }).ok(),
+											};
+											return Ok(Some(vec![item]));
+										}
 									}
 								}
 							}
@@ -1662,7 +1699,10 @@ impl Backend {
 							let slice = ok!(rope.try_slice(range.clone()));
 							let slice = Cow::from(slice);
 							return self.index.hover_model(&slice, Some(lsp_range), false, None);
-						} else if matches!(descriptor, "compute" | "search" | "inverse" | "related" | "inverse_name") {
+						} else if matches!(
+							descriptor,
+							"compute" | "search" | "inverse" | "related" | "inverse_name"
+						) {
 							let single_field = !matches!(descriptor, "related");
 							let mapped_model = if descriptor == "inverse_name" {
 								extract_comodel_name(match_.captures, &contents)
@@ -1743,15 +1783,14 @@ impl Backend {
 			}
 		}
 		// First check if the cursor is on an attribute of Type::Env
-		if let Some((lhs, attr, range)) = Self::attribute_node_at_offset(offset, root, &contents) {
-			if let Some((tid, _scope)) =
-				self.index.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
-			{
-				if matches!(type_cache().resolve(tid), Type::Env) {
-					let lsp_range = Some(rope_conv(range.map_unit(ByteOffset), rope));
-					return self.index.hover_env_attribute(attr, lsp_range);
-				}
-			}
+		if let Some((lhs, attr, range)) = Self::attribute_node_at_offset(offset, root, &contents)
+			&& let Some((tid, _scope)) =
+				self.index
+					.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
+			&& matches!(type_cache().resolve(tid), Type::Env)
+		{
+			let lsp_range = Some(rope_conv(range.map_unit(ByteOffset), rope));
+			return self.index.hover_env_attribute(attr, lsp_range);
 		}
 
 		if let Some((model, prop, range)) = self.attribute_at_offset(offset, root, &contents) {
@@ -1981,10 +2020,7 @@ impl Backend {
 
 		for diag in missing_super_diags {
 			// Extract method name from diagnostic message
-			let method_name = diag
-				.message
-				.strip_prefix("Method `")
-				.and_then(|s| s.split('`').next());
+			let method_name = diag.message.strip_prefix("Method `").and_then(|s| s.split('`').next());
 
 			let Some(method_name) = method_name else {
 				continue;
@@ -1992,7 +2028,10 @@ impl Backend {
 
 			// Find the method node at this location
 			let start_offset: ByteOffset = rope_conv(diag.range.start, rope);
-			let Some(node) = ast.root_node().descendant_for_byte_range(start_offset.0, start_offset.0) else {
+			let Some(node) = ast
+				.root_node()
+				.descendant_for_byte_range(start_offset.0, start_offset.0)
+			else {
 				continue;
 			};
 
@@ -2015,16 +2054,18 @@ impl Backend {
 			};
 
 			// Find the first statement in the block
-			let Some(first_stmt) = block.named_child(0) else {
+			let Some(first_stmt) = block.python_nth_named_child::<0>() else {
 				continue;
 			};
 
 			// Check if it's a docstring - if so, insert after it
 			let insert_after_docstring = first_stmt.kind() == "expression_statement"
-				&& first_stmt.named_child(0).is_some_and(|n| n.kind() == "string");
+				&& first_stmt
+					.python_nth_named_child::<0>()
+					.is_some_and(|n| n.kind() == "string");
 
 			let insert_node = if insert_after_docstring {
-				block.named_child(1).unwrap_or(first_stmt)
+				block.python_nth_named_child::<1>().unwrap_or(first_stmt)
 			} else {
 				first_stmt
 			};
@@ -2295,7 +2336,6 @@ impl Backend {
 
 		Some((needle, range, model))
 	}
-
 }
 
 #[derive(Default, Clone)]

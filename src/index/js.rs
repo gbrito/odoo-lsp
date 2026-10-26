@@ -294,8 +294,12 @@ pub(super) fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<Output
 			}
 
 			// Verify this is a "services" category registration
-			let Some(registry_call) = registry_call_node else { continue };
-			let Some(service_name) = service_name_node else { continue };
+			let Some(registry_call) = registry_call_node else {
+				continue;
+			};
+			let Some(service_name) = service_name_node else {
+				continue;
+			};
 
 			if registry_category_of_callee(registry_call, &contents) != Some("services") {
 				continue;
@@ -390,15 +394,15 @@ pub(super) fn add_root_js(root: Spur, pathbuf: PathBuf) -> anyhow::Result<Output
 			if let Some(component_name) = find_containing_component(hook_call, &contents) {
 				let component = components.entry(component_name.into()).or_default();
 				component.hooks.push(hook_usage);
-				if let Some(service) = service_name {
-					if !component.services.contains(&service) {
-						component.services.push(service);
-					}
+				if let Some(service) = service_name
+					&& !component.services.contains(&service)
+				{
+					component.services.push(service);
 				}
-				if let Some(ref_name) = ref_name {
-					if !component.refs.contains(&ref_name) {
-						component.refs.push(ref_name);
-					}
+				if let Some(ref_name) = ref_name
+					&& !component.refs.contains(&ref_name)
+				{
+					component.refs.push(ref_name);
 				}
 			}
 		}
@@ -490,19 +494,17 @@ fn parse_hook_args(hook_name: &str, first_arg: Option<Node>, contents: &str) -> 
 		}
 		"useBus" => {
 			// useBus(bus, "eventName", callback) - second arg is the event name
-			if let Some(parent) = arg.parent() {
-				if parent.kind() == "arguments" {
-					// Try to get second argument (event name)
-					let mut idx = 0;
-					for child in parent.named_children(&mut parent.walk()) {
-						if idx == 1 && child.kind() == "string" {
-							let event = &contents[child.byte_range().shrink(1)];
-							return HookArgs::Bus {
-								event: Some(ImStr::from(event)),
-							};
-						}
-						idx += 1;
-					}
+			if let Some(parent) = arg.parent()
+				&& parent.kind() == "arguments"
+			{
+				// Try to get second argument (event name)
+				if let Some(child) = parent.named_children(&mut parent.walk()).nth(1)
+					&& child.kind() == "string"
+				{
+					let event = &contents[child.byte_range().shrink(1)];
+					return HookArgs::Bus {
+						event: Some(ImStr::from(event)),
+					};
 				}
 			}
 			return HookArgs::Bus { event: None };
@@ -525,18 +527,18 @@ fn find_containing_component(node: Node, contents: &str) -> Option<Spur> {
 	while let Some(parent) = current {
 		if parent.kind() == "class_body" {
 			// Go up to class_declaration to get the name
-			if let Some(class_decl) = parent.parent() {
-				if class_decl.kind() == "class_declaration" || class_decl.kind() == "class" {
-					// Find the identifier child
-					for child in class_decl.named_children(&mut class_decl.walk()) {
-						if child.kind() == "identifier" {
-							let name = &contents[child.byte_range()];
-							// Only consider classes starting with uppercase (components)
-							if name.chars().next().is_some_and(|c| c.is_uppercase()) {
-								return Some(_I(name));
-							}
-							break;
+			if let Some(class_decl) = parent.parent()
+				&& (class_decl.kind() == "class_declaration" || class_decl.kind() == "class")
+			{
+				// Find the identifier child
+				for child in class_decl.named_children(&mut class_decl.walk()) {
+					if child.kind() == "identifier" {
+						let name = &contents[child.byte_range()];
+						// Only consider classes starting with uppercase (components)
+						if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+							return Some(_I(name));
 						}
+						break;
 					}
 				}
 			}
@@ -637,6 +639,15 @@ impl DerefMut for ComponentIndex {
 }
 
 impl ComponentIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+		self.by_template.clear();
+		// an async lock: a reader holding it right now only sees names of components that are gone
+		if let Ok(mut by_prefix) = self.by_prefix.try_write() {
+			*by_prefix = Default::default();
+		}
+	}
 	pub fn extend(&self, components: HashMap<ComponentName, Component>) {
 		let mut by_prefix = self.by_prefix.try_write().expect(format_loc!("deadlock"));
 		for (name, component) in components {

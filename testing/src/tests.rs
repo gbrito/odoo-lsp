@@ -40,14 +40,25 @@ fn init_tracing() {
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(10))]
 async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
-	std::env::set_current_dir(&root).unwrap();
+	let message = run_fixture(&root).await;
+	if !message.is_empty() {
+		eprintln!("tests failed:\n{message}");
+		ExitCode::FAILURE
+	} else {
+		ExitCode::SUCCESS
+	}
+}
+
+/// Starts a server on the fixture at `root`, checks every assertion in it and returns what failed.
+async fn run_fixture(root: &Path) -> String {
+	std::env::set_current_dir(root).unwrap();
 	let mut server = server::setup_lsp_server(Some(2));
 	init_tracing();
 
 	_ = server
 		.initialize(InitializeParams {
 			workspace_folders: Some(vec![WorkspaceFolder {
-				uri: Url::from_file_path(&root).unwrap(),
+				uri: Url::from_file_path(root).unwrap(),
 				name: root
 					.file_name()
 					.map(|ostr| ostr.to_string_lossy().into_owned())
@@ -61,9 +72,9 @@ async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
 	_ = server.notify::<notification::Initialized>(InitializedParams {});
 
 	// <!> collect expected samples
-	let mut expected = gather_assertions(&root, TestLanguages::Python);
-	expected.extend(gather_assertions(&root, TestLanguages::Xml));
-	expected.extend(gather_assertions(&root, TestLanguages::JavaScript));
+	let mut expected = gather_assertions(root, TestLanguages::Python);
+	expected.extend(gather_assertions(root, TestLanguages::Xml));
+	expected.extend(gather_assertions(root, TestLanguages::JavaScript));
 	expected.retain(|_, expected| {
 		!expected.complete.is_empty()
 			|| !expected.diag.is_empty()
@@ -99,14 +110,66 @@ async fn fixture_test(#[files("fixtures/*")] root: PathBuf) -> ExitCode {
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
 
-	let message = messages.join("\n");
-	let message = message.trim_ascii();
-	if !message.is_empty() {
-		eprintln!("tests failed:\n{message}");
-		ExitCode::FAILURE
-	} else {
-		ExitCode::SUCCESS
-	}
+	messages.join("\n").trim_ascii().to_owned()
+}
+
+/// Points the index cache at an empty directory of this test's own.
+fn private_index_cache(name: &str) -> PathBuf {
+	let cache = std::env::temp_dir().join(format!("odoo-lsp-test-cache-{}-{name}", std::process::id()));
+	_ = std::fs::remove_dir_all(&cache);
+	// the harness configures the shared test cache first, and only once
+	drop(server::setup_lsp_server(None));
+	odoo_lsp::index::cache::configure(Some(true), Some(cache.clone()));
+	cache
+}
+
+fn cached_parts(cache: &Path) -> usize {
+	// a cache that was never written to does not even exist, which globs as an error entry
+	(globwalk::glob(format!("{}/**/*.bin", cache.display())).unwrap())
+		.filter_map(Result::ok)
+		.count()
+}
+
+/// End-to-end check that the index cache honors the `index.cache` toggle: `index_cache_disabled`
+/// is the `basic` fixture's module with a `.odoo_lsp` containing `"index": { "cache": false }`.
+#[rstest]
+#[case::enabled("basic", true)]
+#[case::disabled("index_cache_disabled", false)]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(10))]
+async fn index_cache_toggle(#[case] fixture: &str, #[case] expect_cached: bool) {
+	let cache = private_index_cache(fixture);
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(fixture);
+
+	let failures = run_fixture(&root).await;
+	assert!(failures.is_empty(), "{failures}");
+	assert_eq!(cached_parts(&cache) > 0, expect_cached, "in {}", cache.display());
+	_ = std::fs::remove_dir_all(&cache);
+}
+
+/// A module loaded from the persistent index cache must behave exactly like a freshly indexed one.
+///
+/// The first server starts on a private, empty cache and therefore has to index the fixture; the
+/// second one is served from what the first one stored. Both must satisfy every assertion of the
+/// fixture - between them they cover models, records, templates, components and access rules.
+#[rstest]
+#[case("basic")]
+#[case("basic_xml")]
+#[case("js_completion")]
+#[case("security_rules")]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn cached_index_is_equivalent(#[case] fixture: &str) {
+	let cache = private_index_cache(fixture);
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(fixture);
+
+	let cold = run_fixture(&root).await;
+	assert!(cold.is_empty(), "freshly indexed:\n{cold}");
+	assert!(cached_parts(&cache) > 0, "nothing was written to {}", cache.display());
+
+	let warm = run_fixture(&root).await;
+	assert!(warm.is_empty(), "served from the cache:\n{warm}");
+	_ = std::fs::remove_dir_all(&cache);
 }
 
 /// End-to-end check that the built-in RELAX NG (`odoo.rng`) schema fallback
@@ -187,6 +250,414 @@ async fn xml_schema_toggle(#[case] fixture: &str, #[case] expect_schema: bool) {
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
+}
+
+async fn start_server(root: &Path) -> async_lsp::ServerSocket {
+	init_tracing();
+	let mut server = server::setup_lsp_server(Some(2));
+	server
+		.initialize(InitializeParams {
+			workspace_folders: Some(vec![WorkspaceFolder {
+				uri: Url::from_file_path(root).unwrap(),
+				name: "workspace".to_string(),
+			}]),
+			..Default::default()
+		})
+		.await
+		.expect("initialize failed");
+	_ = server.notify::<notification::Initialized>(InitializedParams {});
+	server
+}
+
+fn open(server: &mut async_lsp::ServerSocket, path: &Path) -> Url {
+	let uri = Url::from_file_path(path).unwrap();
+	let language_id = match path.extension().and_then(|ext| ext.to_str()) {
+		Some("xml") => "xml",
+		_ => "python",
+	};
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: uri.clone(),
+			language_id: language_id.to_string(),
+			version: 1,
+			text: std::fs::read_to_string(path).unwrap(),
+		},
+	});
+	uri
+}
+
+/// Labels offered right after the `self.` on the last line of `path`.
+async fn complete_on_self(server: &mut async_lsp::ServerSocket, uri: &Url, path: &Path) -> Vec<String> {
+	let text = std::fs::read_to_string(path).unwrap();
+	let line = text.lines().count() as u32 - 1;
+	let character = text.lines().last().unwrap().len() as u32;
+	let completions = server
+		.completion(CompletionParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: None,
+		})
+		.await
+		.expect("completion request failed");
+	match completions {
+		Some(CompletionResponse::List(list)) => list.items.into_iter().map(|it| it.label).collect(),
+		Some(CompletionResponse::Array(items)) => items.into_iter().map(|it| it.label).collect(),
+		None => vec![],
+	}
+}
+
+/// The `checkouts` fixture holds the module `foo` twice below one root, the way a git worktree
+/// next to the main checkout does. A model can only come from one of them at a time: the server
+/// has to follow the file that is opened, in both directions.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn follows_the_opened_checkout() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/checkouts");
+	let mut server = start_server(&root).await;
+
+	let main = root.join("main/foo/models.py");
+	let uri = open(&mut server, &main);
+	let labels = complete_on_self(&mut server, &uri, &main).await;
+	assert!(labels.contains(&"from_main".to_string()), "main: {labels:?}");
+	assert!(!labels.contains(&"from_worktree".to_string()), "main: {labels:?}");
+
+	let worktree = root.join("worktree/foo/models.py");
+	let uri = open(&mut server, &worktree);
+	let labels = complete_on_self(&mut server, &uri, &worktree).await;
+	assert!(labels.contains(&"from_worktree".to_string()), "worktree: {labels:?}");
+	assert!(!labels.contains(&"from_main".to_string()), "worktree: {labels:?}");
+
+	// and back again, through a file that was not open before
+	let other = root.join("main/foo/other.py");
+	let uri = open(&mut server, &other);
+	let labels = complete_on_self(&mut server, &uri, &other).await;
+	assert!(labels.contains(&"from_main".to_string()), "back on main: {labels:?}");
+	assert!(
+		!labels.contains(&"from_worktree".to_string()),
+		"back on main: {labels:?}"
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// `references` lists uses, not only definitions: of a field, of a method (from where it is
+/// defined) and of an XML id, in the modules that can see them and nowhere else (`other` has a
+/// field and a method of the same names on an unrelated model).
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn references_list_uses() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/references");
+	let mut server = start_server(&root).await;
+	let order = root.join("foo/models/order.py");
+	let uri = open(&mut server, &order);
+	open(&mut server, &root.join("bar/models/order.py"));
+	let bar_views = root.join("bar/views/order_views.xml");
+	let bar_views_uri = open(&mut server, &bar_views);
+
+	// ref.line has an `amount` of its own: neither its definition nor its uses are listed
+	let amount = [
+		"bar/models/line.py:10:29",
+		"bar/models/line.py:4:44",
+		"bar/models/line.py:6:27",
+		"bar/models/line.py:8:36",
+		"bar/models/line.py:9:40",
+		"bar/models/order.py:8:20",
+		"bar/models/order.py:8:62",
+		"bar/views/order_views.xml:4:16",
+		"bar/views/variant_views.xml:10:22",
+		"bar/views/variant_views.xml:4:22",
+		"foo/models/order.py:3:4",
+		"foo/models/order.py:6:18",
+		"foo/models/order.py:9:32",
+		"foo/views/order_views.xml:5:17",
+	];
+	assert_eq!(references(&mut server, &root, &uri, 3, 5).await, amount);
+	// from a view inheriting another without naming its model
+	assert_eq!(references(&mut server, &root, &bar_views_uri, 4, 17).await, amount);
+	// from a model sharing the field with its siblings through their parent
+	let variant_views_uri = open(&mut server, &root.join("bar/views/variant_views.xml"));
+	assert_eq!(references(&mut server, &root, &variant_views_uri, 4, 22).await, amount);
+	// from the strings naming it: related=, depends, mapped and a domain
+	let line_uri = open(&mut server, &root.join("bar/models/line.py"));
+	for (line, column) in [(4, 45), (6, 28), (8, 41), (9, 41)] {
+		assert_eq!(
+			references(&mut server, &root, &line_uri, line, column).await,
+			amount,
+			"from line.py:{line}:{column}"
+		);
+	}
+	assert_eq!(
+		definition(&mut server, &root, &bar_views_uri, 4, 17).await.as_deref(),
+		Some("foo/models/order.py:3:4")
+	);
+
+	let method = references(&mut server, &root, &uri, 7, 10).await;
+	assert_eq!(
+		method,
+		[
+			"bar/models/order.py:3:4",
+			"bar/models/order.py:4:16",
+			"foo/models/order.py:12:13",
+			"foo/models/order.py:4:34",
+			"foo/models/order.py:7:4",
+		]
+	);
+	let button = references(&mut server, &root, &uri, 11, 10).await;
+	assert_eq!(button, ["foo/models/order.py:11:4", "foo/views/order_views.xml:6:18",]);
+
+	let callers = incoming_calls(&mut server, &root, &uri, 7, 10).await;
+	assert_eq!(
+		callers,
+		[
+			"_compute_total bar/models/order.py:3:8 [4:16]",
+			"action_recompute foo/models/order.py:11:8 [12:13]",
+		]
+	);
+
+	let bar = root.join("bar/models/order.py");
+	let bar_uri = Url::from_file_path(&bar).unwrap();
+	let xml_id = references(&mut server, &root, &bar_uri, 7, 30).await;
+	assert_eq!(
+		xml_id,
+		[
+			"bar/models/order.py:7:29",
+			"bar/views/order_views.xml:2:32",
+			"foo/views/order_views.xml:11:32",
+			"foo/views/order_views.xml:1:1",
+		]
+	);
+
+	// only the id is replaced, qualified where it was written qualified
+	let edits = rename(&mut server, &root, &bar_uri, 7, 30, "view_order_main").await;
+	assert_eq!(
+		edits,
+		[
+			"bar/models/order.py:7:29-7:48 foo.view_order_main",
+			"bar/views/order_views.xml:2:32-2:51 foo.view_order_main",
+			"foo/views/order_views.xml:11:32-11:47 view_order_main",
+			"foo/views/order_views.xml:1:13-1:28 view_order_main",
+		]
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// `path:line:character` of `location`, relative to `root`.
+fn location_at(root: &Path, location: &Location) -> String {
+	let path = location.uri.to_file_path().unwrap();
+	let path = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+	format!(
+		"{path}:{}:{}",
+		location.range.start.line, location.range.start.character
+	)
+}
+
+fn text_document_position(uri: &Url, line: u32, character: u32) -> TextDocumentPositionParams {
+	TextDocumentPositionParams {
+		text_document: TextDocumentIdentifier { uri: uri.clone() },
+		position: Position { line, character },
+	}
+}
+
+/// Where go-to-definition at `line`, `character` of `uri` leads.
+async fn definition(
+	server: &mut async_lsp::ServerSocket,
+	root: &Path,
+	uri: &Url,
+	line: u32,
+	character: u32,
+) -> Option<String> {
+	let definition = server
+		.definition(GotoDefinitionParams {
+			text_document_position_params: text_document_position(uri, line, character),
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await
+		.expect("definition failed");
+	match definition? {
+		GotoDefinitionResponse::Scalar(location) => Some(location_at(root, &location)),
+		other => panic!("unexpected definition {other:?}"),
+	}
+}
+
+/// `caller path:line:character [ranges]` of each caller of the method at `line`, `character`.
+async fn incoming_calls(
+	server: &mut async_lsp::ServerSocket,
+	root: &Path,
+	uri: &Url,
+	line: u32,
+	character: u32,
+) -> Vec<String> {
+	let items = server
+		.prepare_call_hierarchy(CallHierarchyPrepareParams {
+			text_document_position_params: text_document_position(uri, line, character),
+			work_done_progress_params: Default::default(),
+		})
+		.await
+		.expect("prepareCallHierarchy failed");
+	let item = items
+		.and_then(|items| items.into_iter().next())
+		.expect("no call hierarchy item");
+	let calls = server
+		.incoming_calls(CallHierarchyIncomingCallsParams {
+			item,
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+		})
+		.await
+		.expect("incomingCalls failed")
+		.unwrap_or_default();
+	let mut calls = (calls.into_iter())
+		.map(|call| {
+			let from = Location {
+				uri: call.from.uri.clone(),
+				range: call.from.selection_range,
+			};
+			let ranges = (call.from_ranges.iter())
+				.map(|range| format!("{}:{}", range.start.line, range.start.character))
+				.collect::<Vec<_>>();
+			format!(
+				"{} {} [{}]",
+				call.from.name,
+				location_at(root, &from),
+				ranges.join(", ")
+			)
+		})
+		.collect::<Vec<_>>();
+	calls.sort();
+	calls
+}
+
+/// `path:start-end new_text` of each edit renaming the symbol at `line`, `character` of `uri`.
+async fn rename(
+	server: &mut async_lsp::ServerSocket,
+	root: &Path,
+	uri: &Url,
+	line: u32,
+	character: u32,
+	new_name: &str,
+) -> Vec<String> {
+	let edit = server
+		.rename(RenameParams {
+			text_document_position: text_document_position(uri, line, character),
+			new_name: new_name.to_string(),
+			work_done_progress_params: Default::default(),
+		})
+		.await
+		.expect("rename failed")
+		.expect("nothing to rename");
+	let mut edits = vec![];
+	for (uri, changes) in edit.changes.unwrap_or_default() {
+		for change in changes {
+			let start = location_at(
+				root,
+				&Location {
+					uri: uri.clone(),
+					range: change.range,
+				},
+			);
+			let end = change.range.end;
+			edits.push(format!("{start}-{}:{} {}", end.line, end.character, change.new_text));
+		}
+	}
+	edits.sort();
+	edits
+}
+
+/// `path:line:character` of each reference at `line`, `character` of `uri`, relative to `root`
+/// and sorted.
+async fn references(
+	server: &mut async_lsp::ServerSocket,
+	root: &Path,
+	uri: &Url,
+	line: u32,
+	character: u32,
+) -> Vec<String> {
+	let locations = server
+		.references(ReferenceParams {
+			text_document_position: TextDocumentPositionParams {
+				text_document: TextDocumentIdentifier { uri: uri.clone() },
+				position: Position { line, character },
+			},
+			work_done_progress_params: Default::default(),
+			partial_result_params: Default::default(),
+			context: ReferenceContext {
+				include_declaration: true,
+			},
+		})
+		.await
+		.expect("references failed")
+		.unwrap_or_default();
+	let mut locations = (locations.into_iter())
+		.map(|location| {
+			let path = location.uri.to_file_path().unwrap();
+			let path = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+			format!(
+				"{path}:{}:{}",
+				location.range.start.line, location.range.start.character
+			)
+		})
+		.collect::<Vec<_>>();
+	locations.sort();
+	locations
+}
+
+/// A branch switch or a pull changes files the editor never told the server about. With file
+/// watching, the client reports them and the index has to catch up without a restart.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn notices_changes_on_disk() {
+	let root = std::env::temp_dir().join(format!("odoo-lsp-test-watch-{}", std::process::id()));
+	_ = std::fs::remove_dir_all(&root);
+	std::fs::create_dir_all(root.join("foo")).unwrap();
+	std::fs::write(root.join("foo/__manifest__.py"), r#"{"name": "foo"}"#).unwrap();
+	let models = root.join("foo/models.py");
+	std::fs::write(
+		&models,
+		"class Foo(Model):\n    _name = \"foo\"\n\n    before = fields.Char()\n\n    def method(self):\n        self.\n",
+	)
+	.unwrap();
+	let extension = root.join("foo/extension.py");
+	std::fs::write(&extension, "class FooExtension(Model):\n    _inherit = \"foo\"\n").unwrap();
+
+	let mut server = start_server(&root).await;
+	let uri = open(&mut server, &models);
+	let labels = complete_on_self(&mut server, &uri, &models).await;
+	assert!(labels.contains(&"before".to_string()), "{labels:?}");
+	assert!(!labels.contains(&"after".to_string()), "{labels:?}");
+
+	// what `git checkout` does: rewrite a file that is not open, behind the server's back
+	std::fs::write(
+		&extension,
+		"class FooExtension(Model):\n    _inherit = \"foo\"\n\n    after = fields.Char()\n",
+	)
+	.unwrap();
+	_ = server.did_change_watched_files(DidChangeWatchedFilesParams {
+		changes: vec![FileEvent {
+			uri: Url::from_file_path(&extension).unwrap(),
+			typ: FileChangeType::CHANGED,
+		}],
+	});
+	// the rebuild is debounced
+	tokio::time::sleep(Duration::from_millis(800)).await;
+
+	let labels = complete_on_self(&mut server, &uri, &models).await;
+	assert!(labels.contains(&"after".to_string()), "{labels:?}");
+	assert!(labels.contains(&"before".to_string()), "{labels:?}");
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+	_ = std::fs::remove_dir_all(&root);
 }
 
 /// Full-server harness for the "deadlock when opening files" symptom.
@@ -551,16 +1022,13 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 					Ok(Some(hints)) => {
 						// Find a hint at or near the expected position
 						let matching_hint = hints.iter().find(|hint| {
-							hint.position.line == position.line
-								&& hint.position.character >= position.character
+							hint.position.line == position.line && hint.position.character >= position.character
 						});
 
 						if let Some(hint) = matching_hint {
 							let label = match &hint.label {
 								InlayHintLabel::String(s) => s.clone(),
-								InlayHintLabel::LabelParts(parts) => {
-									parts.iter().map(|p| p.value.as_str()).collect()
-								}
+								InlayHintLabel::LabelParts(parts) => parts.iter().map(|p| p.value.as_str()).collect(),
 							};
 							// Check if the hint contains the expected text
 							if !label.contains(&expected_hint) {
@@ -580,7 +1048,10 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 								position.line + 1,
 								position.character + 1,
 								expected_hint,
-								hints.iter().map(|h| format!("{}:{} - {:?}", h.position.line, h.position.character, h.label)).collect::<Vec<_>>()
+								hints
+									.iter()
+									.map(|h| format!("{}:{} - {:?}", h.position.line, h.position.character, h.label))
+									.collect::<Vec<_>>()
 							)
 						}
 					}
@@ -648,7 +1119,16 @@ async fn gather_expecteds(mut server: async_lsp::ServerSocket, path: PathBuf, ex
 							position.line + 1,
 							position.character + 1,
 							expected_type,
-							decoded.iter().map(|t| format!("{}:{}-{} {}", t.line, t.start_char, t.start_char + t.length, token_type_name(t.token_type))).collect::<Vec<_>>()
+							decoded
+								.iter()
+								.map(|t| format!(
+									"{}:{}-{} {}",
+									t.line,
+									t.start_char,
+									t.start_char + t.length,
+									token_type_name(t.token_type)
+								))
+								.collect::<Vec<_>>()
 						));
 					}
 				}

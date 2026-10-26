@@ -63,17 +63,11 @@ impl Backend {
 		}
 
 		let path = params.text_document_position.text_document.uri.to_file_path();
-		let current_module = path
-			.as_ref()
-			.and_then(|p| self.index.find_module_of(p));
+		let current_module = path.as_ref().and_then(|p| self.index.find_module_of(p));
 
 		match context.column_type {
-			Some(CsvColumn::ModelId) => {
-				self.complete_csv_model_id(&context, &contents, rope)
-			}
-			Some(CsvColumn::GroupId) => {
-				self.complete_csv_group_id(&context, &contents, rope, current_module)
-			}
+			Some(CsvColumn::ModelId) => self.complete_csv_model_id(&context, &contents, rope),
+			Some(CsvColumn::GroupId) => self.complete_csv_group_id(&context, &contents, rope, current_module),
 			_ => Ok(None),
 		}
 	}
@@ -293,9 +287,7 @@ impl Backend {
 	}
 
 	fn hover_csv_model_id(&self, cell_value: &str, range: Range) -> anyhow::Result<Option<Hover>> {
-		let Some(model_name) =
-			crate::index::access::resolve_model_from_csv_ref(cell_value, &self.index.models)
-		else {
+		let Some(model_name) = crate::index::access::resolve_model_from_csv_ref(cell_value, &self.index.models) else {
 			return Ok(None);
 		};
 
@@ -327,7 +319,10 @@ impl Backend {
 			value.push_str("**Existing access rules:**\n");
 			for rule_id in access_rules.iter().take(5) {
 				if let Some(rule) = self.index.access_rules.get(rule_id) {
-					let group = rule.group_id.map(|g| _R(g).to_string()).unwrap_or_else(|| "Public".to_string());
+					let group = rule
+						.group_id
+						.map(|g| _R(g).to_string())
+						.unwrap_or_else(|| "Public".to_string());
 					value.push_str(&format!("- `{}` ({}) [{}]\n", rule.id, group, rule.permission_string()));
 				}
 			}
@@ -431,9 +426,7 @@ impl Backend {
 	}
 
 	fn goto_csv_model_id(&self, cell_value: &str) -> anyhow::Result<Option<GotoDefinitionResponse>> {
-		let Some(model_name) =
-			crate::index::access::resolve_model_from_csv_ref(cell_value, &self.index.models)
-		else {
+		let Some(model_name) = crate::index::access::resolve_model_from_csv_ref(cell_value, &self.index.models) else {
 			return Ok(None);
 		};
 
@@ -446,13 +439,13 @@ impl Backend {
 		};
 
 		let loc = model.base.as_ref().or_else(|| model.descendants.first());
-		if let Some(loc) = loc {
-			if let Some(uri) = Uri::from_file_path(loc.0.path.to_path()) {
-				return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-					uri,
-					range: loc.0.range,
-				})));
-			}
+		if let Some(loc) = loc
+			&& let Some(uri) = Uri::from_file_path(loc.0.path.to_path())
+		{
+			return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+				uri,
+				range: loc.0.range,
+			})));
 		}
 
 		Ok(None)
@@ -494,11 +487,7 @@ impl Backend {
 	}
 
 	/// Provide diagnostics for CSV files
-	pub fn csv_diagnostics(
-		&self,
-		contents: &str,
-		current_module: Option<crate::index::ModuleName>,
-	) -> Vec<Diagnostic> {
+	pub fn csv_diagnostics(&self, contents: &str, current_module: Option<crate::index::ModuleName>) -> Vec<Diagnostic> {
 		let mut diagnostics = vec![];
 		let lines: Vec<&str> = contents.lines().collect();
 
@@ -525,70 +514,70 @@ impl Backend {
 
 			let fields = parse_csv_fields(line);
 
-			if let Some(idx) = model_idx {
-				if let Some(field) = fields.get(idx) {
-					let model_ref = field.value.trim();
-					if !model_ref.is_empty() {
-						if let Some(model_name) =
-							crate::index::access::resolve_model_from_csv_ref(model_ref, &self.index.models)
+			if let Some(idx) = model_idx
+				&& let Some(field) = fields.get(idx)
+			{
+				let model_ref = field.value.trim();
+				if !model_ref.is_empty() {
+					if let Some(model_name) =
+						crate::index::access::resolve_model_from_csv_ref(model_ref, &self.index.models)
+					{
+						if !_G(&model_name)
+							.map(|k| self.index.models.contains_key(&k))
+							.unwrap_or(false)
 						{
-							if !_G(&model_name)
-								.map(|k| self.index.models.contains_key(&k))
-								.unwrap_or(false)
-							{
-								let start = rope_conv(ByteOffset(line_offset + field.start), rope_slice);
-								let end = rope_conv(ByteOffset(line_offset + field.end), rope_slice);
-								diagnostics.push(Diagnostic {
-									range: Range { start, end },
-									severity: Some(DiagnosticSeverity::WARNING),
-									source: Some("odoo-lsp".to_string()),
-									message: format!("Model '{}' not found", model_name),
-									..Default::default()
-								});
-							}
-						} else {
-							let start = rope_conv(ByteOffset(line_offset + field.start), rope_slice);
-							let end = rope_conv(ByteOffset(line_offset + field.end), rope_slice);
-							diagnostics.push(Diagnostic {
-								range: Range { start, end },
-								severity: Some(DiagnosticSeverity::ERROR),
-								source: Some("odoo-lsp".to_string()),
-								message: format!(
-									"Invalid model reference '{}'. Expected format: model_<model_name>",
-									model_ref
-								),
-								..Default::default()
-							});
-						}
-					}
-				}
-			}
-
-			// Check group_id
-			if let Some(idx) = group_idx {
-				if let Some(field) = fields.get(idx) {
-					let group_ref = field.value.trim();
-					if !group_ref.is_empty() {
-						// Qualify the group reference if needed
-						let qualified = if group_ref.contains('.') {
-							group_ref.to_string()
-						} else if let Some(module) = current_module {
-							format!("{}.{}", _R(module), group_ref)
-						} else {
-							group_ref.to_string()
-						};
-
-						if _G(&qualified).is_none() {
 							let start = rope_conv(ByteOffset(line_offset + field.start), rope_slice);
 							let end = rope_conv(ByteOffset(line_offset + field.end), rope_slice);
 							diagnostics.push(Diagnostic {
 								range: Range { start, end },
 								severity: Some(DiagnosticSeverity::WARNING),
 								source: Some("odoo-lsp".to_string()),
-								message: format!("Group '{}' not found", qualified),
+								message: format!("Model '{}' not found", model_name),
 								..Default::default()
 							});
 						}
+					} else {
+						let start = rope_conv(ByteOffset(line_offset + field.start), rope_slice);
+						let end = rope_conv(ByteOffset(line_offset + field.end), rope_slice);
+						diagnostics.push(Diagnostic {
+							range: Range { start, end },
+							severity: Some(DiagnosticSeverity::ERROR),
+							source: Some("odoo-lsp".to_string()),
+							message: format!(
+								"Invalid model reference '{}'. Expected format: model_<model_name>",
+								model_ref
+							),
+							..Default::default()
+						});
+					}
+				}
+			}
+
+			// Check group_id
+			if let Some(idx) = group_idx
+				&& let Some(field) = fields.get(idx)
+			{
+				let group_ref = field.value.trim();
+				if !group_ref.is_empty() {
+					// Qualify the group reference if needed
+					let qualified = if group_ref.contains('.') {
+						group_ref.to_string()
+					} else if let Some(module) = current_module {
+						format!("{}.{}", _R(module), group_ref)
+					} else {
+						group_ref.to_string()
+					};
+
+					if _G(&qualified).is_none() {
+						let start = rope_conv(ByteOffset(line_offset + field.start), rope_slice);
+						let end = rope_conv(ByteOffset(line_offset + field.end), rope_slice);
+						diagnostics.push(Diagnostic {
+							range: Range { start, end },
+							severity: Some(DiagnosticSeverity::WARNING),
+							source: Some("odoo-lsp".to_string()),
+							message: format!("Group '{}' not found", qualified),
+							..Default::default()
+						});
 					}
 				}
 			}

@@ -8,7 +8,7 @@
 
 use roxmltree::Node;
 
-use super::{attribute_value_range, node_tag_range, ValidationContext};
+use super::{ValidationContext, attribute_value_range, node_tag_range};
 use crate::xml::diagnostic_codes::XmlDiagnosticCode;
 
 /// Valid attributes for `<act_window>` element.
@@ -89,96 +89,96 @@ pub fn validate_act_window(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Validate res_model exists
-	if let Some(model_name) = res_model {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "res_model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ActWindowResModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = res_model
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "res_model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::ActWindowResModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	// Validate src_model exists if specified
-	if let Some(model_name) = node.attribute("src_model") {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "src_model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ActWindowSrcModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = node.attribute("src_model")
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "src_model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::ActWindowSrcModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	// Validate binding_model exists if specified
-	if let Some(model_name) = node.attribute("binding_model") {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "binding_model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ActWindowSrcModelNotFound,
-					range,
-					&format!("Binding model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = node.attribute("binding_model")
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "binding_model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::ActWindowSrcModelNotFound,
+			range,
+			&format!("Binding model '{}' not found", model_name),
+		);
 	}
 
 	// Validate view_mode if specified
 	if let Some(view_mode) = node.attribute("view_mode") {
 		for mode in view_mode.split(',') {
 			let mode = mode.trim();
-			if !mode.is_empty() && !VALID_VIEW_MODES.contains(&mode) {
-				if let Some(range) = attribute_value_range(node, "view_mode") {
-					ctx.add_diagnostic_with_message(
-						XmlDiagnosticCode::ActWindowInvalidViewMode,
-						range,
-						&format!(
-							"Invalid view mode '{}'; expected one of: {}",
-							mode,
-							VALID_VIEW_MODES.join(", ")
-						),
-					);
-					break;
-				}
+			if !mode.is_empty()
+				&& !VALID_VIEW_MODES.contains(&mode)
+				&& let Some(range) = attribute_value_range(node, "view_mode")
+			{
+				ctx.add_diagnostic_with_message(
+					XmlDiagnosticCode::ActWindowInvalidViewMode,
+					range,
+					&format!(
+						"Invalid view mode '{}'; expected one of: {}",
+						mode,
+						VALID_VIEW_MODES.join(", ")
+					),
+				);
+				break;
 			}
 		}
 	}
 
 	// Validate target if specified
-	if let Some(target) = node.attribute("target") {
-		if !VALID_TARGETS.contains(&target) {
-			if let Some(range) = attribute_value_range(node, "target") {
-				ctx.add_diagnostic(XmlDiagnosticCode::ActWindowInvalidTarget, range);
-			}
-		}
+	if let Some(target) = node.attribute("target")
+		&& !VALID_TARGETS.contains(&target)
+		&& let Some(range) = attribute_value_range(node, "target")
+	{
+		ctx.add_diagnostic(XmlDiagnosticCode::ActWindowInvalidTarget, range);
 	}
 
 	// Validate binding_type if specified
-	if let Some(binding_type) = node.attribute("binding_type") {
-		if !VALID_BINDING_TYPES.contains(&binding_type) {
-			if let Some(range) = attribute_value_range(node, "binding_type") {
-				ctx.add_diagnostic(XmlDiagnosticCode::ActWindowInvalidBindingType, range);
-			}
-		}
+	if let Some(binding_type) = node.attribute("binding_type")
+		&& !VALID_BINDING_TYPES.contains(&binding_type)
+		&& let Some(range) = attribute_value_range(node, "binding_type")
+	{
+		ctx.add_diagnostic(XmlDiagnosticCode::ActWindowInvalidBindingType, range);
 	}
 
 	// Validate binding_views if specified (format: "view_type1,view_type2")
 	if let Some(binding_views) = node.attribute("binding_views") {
 		for view_type in binding_views.split(',') {
 			let view_type = view_type.trim();
-			if !view_type.is_empty() && !VALID_VIEW_MODES.contains(&view_type) {
-				if let Some(range) = attribute_value_range(node, "binding_views") {
-					ctx.add_diagnostic_with_message(
-						XmlDiagnosticCode::ActWindowInvalidBindingViews,
-						range,
-						&format!("Invalid view type '{}' in binding_views", view_type),
-					);
-					break;
-				}
+			if !view_type.is_empty()
+				&& !VALID_VIEW_MODES.contains(&view_type)
+				&& let Some(range) = attribute_value_range(node, "binding_views")
+			{
+				ctx.add_diagnostic_with_message(
+					XmlDiagnosticCode::ActWindowInvalidBindingViews,
+					range,
+					&format!("Invalid view type '{}' in binding_views", view_type),
+				);
+				break;
 			}
 		}
 	}
@@ -190,14 +190,14 @@ pub fn validate_act_window(ctx: &mut ValidationContext<'_>, node: &Node) {
 
 	// Validate all attributes are known
 	for attr in node.attributes() {
-		if !VALID_ACT_WINDOW_ATTRS.contains(&attr.name()) {
-			if let Some(range) = super::attribute_name_range(node, attr.name()) {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ActWindowInvalidAttribute,
-					range,
-					&format!("Unknown attribute '{}' on act_window element", attr.name()),
-				);
-			}
+		if !VALID_ACT_WINDOW_ATTRS.contains(&attr.name())
+			&& let Some(range) = super::attribute_name_range(node, attr.name())
+		{
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::ActWindowInvalidAttribute,
+				range,
+				&format!("Unknown attribute '{}' on act_window element", attr.name()),
+			);
 		}
 	}
 
@@ -233,48 +233,46 @@ pub fn validate_report(ctx: &mut ValidationContext<'_>, node: &Node) {
 	}
 
 	// Validate model exists
-	if let Some(model_name) = model {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ReportModelNotFound,
-					range,
-					&format!("Model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = model
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::ReportModelNotFound,
+			range,
+			&format!("Model '{}' not found", model_name),
+		);
 	}
 
 	// Validate binding_model exists if specified
-	if let Some(model_name) = node.attribute("binding_model") {
-		if !model_name.is_empty() && !ctx.model_exists(model_name) {
-			if let Some(range) = attribute_value_range(node, "binding_model") {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ReportModelNotFound,
-					range,
-					&format!("Binding model '{}' not found", model_name),
-				);
-			}
-		}
+	if let Some(model_name) = node.attribute("binding_model")
+		&& !model_name.is_empty()
+		&& !ctx.model_exists(model_name)
+		&& let Some(range) = attribute_value_range(node, "binding_model")
+	{
+		ctx.add_diagnostic_with_message(
+			XmlDiagnosticCode::ReportModelNotFound,
+			range,
+			&format!("Binding model '{}' not found", model_name),
+		);
 	}
 
 	// Validate report_type if specified
-	if let Some(report_type) = node.attribute("report_type") {
-		if !VALID_REPORT_TYPES.contains(&report_type) {
-			if let Some(range) = attribute_value_range(node, "report_type") {
-				ctx.add_diagnostic(XmlDiagnosticCode::ReportInvalidReportType, range);
-			}
-		}
+	if let Some(report_type) = node.attribute("report_type")
+		&& !VALID_REPORT_TYPES.contains(&report_type)
+		&& let Some(range) = attribute_value_range(node, "report_type")
+	{
+		ctx.add_diagnostic(XmlDiagnosticCode::ReportInvalidReportType, range);
 	}
 
 	// Validate binding_type if specified
-	if let Some(binding_type) = node.attribute("binding_type") {
-		if !VALID_BINDING_TYPES.contains(&binding_type) {
-			if let Some(range) = attribute_value_range(node, "binding_type") {
-				// Reuse the act_window invalid binding type error
-				ctx.add_diagnostic(XmlDiagnosticCode::ActWindowInvalidBindingType, range);
-			}
-		}
+	if let Some(binding_type) = node.attribute("binding_type")
+		&& !VALID_BINDING_TYPES.contains(&binding_type)
+		&& let Some(range) = attribute_value_range(node, "binding_type")
+	{
+		// Reuse the act_window invalid binding type error
+		ctx.add_diagnostic(XmlDiagnosticCode::ActWindowInvalidBindingType, range);
 	}
 
 	// Validate groups attribute if present
@@ -284,14 +282,14 @@ pub fn validate_report(ctx: &mut ValidationContext<'_>, node: &Node) {
 
 	// Validate all attributes are known
 	for attr in node.attributes() {
-		if !VALID_REPORT_ATTRS.contains(&attr.name()) {
-			if let Some(range) = super::attribute_name_range(node, attr.name()) {
-				ctx.add_diagnostic_with_message(
-					XmlDiagnosticCode::ReportInvalidAttribute,
-					range,
-					&format!("Unknown attribute '{}' on report element", attr.name()),
-				);
-			}
+		if !VALID_REPORT_ATTRS.contains(&attr.name())
+			&& let Some(range) = super::attribute_name_range(node, attr.name())
+		{
+			ctx.add_diagnostic_with_message(
+				XmlDiagnosticCode::ReportInvalidAttribute,
+				range,
+				&format!("Unknown attribute '{}' on report element", attr.name()),
+			);
 		}
 	}
 

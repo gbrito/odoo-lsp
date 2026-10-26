@@ -27,7 +27,7 @@ use crate::{ImStr, errloc, format_loc, test_utils};
 
 pub const BASE_MODEL: &str = "base";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Model {
 	pub type_: ModelType,
 	pub range: Range,
@@ -36,7 +36,7 @@ pub struct Model {
 	pub base_type: ModelBaseType,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ModelType {
 	Base { name: ImStr, ancestors: Vec<ImStr> },
 	Inherit(Vec<ImStr>),
@@ -66,7 +66,7 @@ impl ModelType {
 /// - `Model`: Regular persistent model, requires access rules
 /// - `TransientModel`: Wizard/temporary model, still requires access rules
 /// - `AbstractModel`: Abstract mixin, cannot have access rules (not persisted)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ModelBaseType {
 	#[default]
 	Model,
@@ -145,14 +145,42 @@ pub struct Field {
 	pub definition: Option<ImStr>,
 }
 
+/// Memoized return types keyed by argument types, allocated on first use.
+///
+/// The underlying concurrent cache pre-allocates its shards, while only the few callables whose
+/// return type gets evaluated ever need it. That adds up over the tens of thousands of methods
+/// and functions of an Odoo checkout.
+#[derive(Default)]
+pub struct EvalCache(std::sync::OnceLock<Cache<Vec<TypeId>, TypeId>>);
+
+impl EvalCache {
+	#[inline]
+	pub fn get(&self, key: &Vec<TypeId>) -> Option<TypeId> {
+		self.0.get()?.get(key)
+	}
+	#[inline]
+	pub fn insert(&self, key: Vec<TypeId>, value: TypeId) {
+		self.0.get_or_init(|| Cache::new(8)).insert(key, value);
+	}
+}
+
+impl core::fmt::Debug for EvalCache {
+	fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+		f.write_str(if self.0.get().is_some() {
+			"EvalCache(..)"
+		} else {
+			"EvalCache(unused)"
+		})
+	}
+}
+
 #[derive(Debug, SmartDefault)]
 pub struct Method {
 	pub locations: Vec<TrackedMinLoc>,
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
 	pub pending_eval: AtomicBool,
-	#[default(_code = "Cache::new(8)")]
-	pub eval_cache: Cache<Vec<TypeId>, TypeId>,
+	pub eval_cache: EvalCache,
 }
 
 impl Clone for Method {
@@ -162,7 +190,7 @@ impl Clone for Method {
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
 			pending_eval: AtomicBool::new(false),
-			eval_cache: Cache::new(8),
+			eval_cache: EvalCache::default(),
 		}
 	}
 }
@@ -174,7 +202,7 @@ pub struct Function {
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
 	pub pending_eval: AtomicBool,
-	pub eval_cache: Cache<Vec<TypeId>, TypeId>,
+	pub eval_cache: EvalCache,
 }
 
 impl Function {
@@ -184,7 +212,7 @@ impl Function {
 			docstring: None,
 			arguments: None,
 			pending_eval: AtomicBool::new(false),
-			eval_cache: Cache::new(8),
+			eval_cache: EvalCache::default(),
 		}
 	}
 }
@@ -196,7 +224,7 @@ impl Clone for Function {
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
 			pending_eval: AtomicBool::new(false),
-			eval_cache: Cache::new(8),
+			eval_cache: EvalCache::default(),
 		}
 	}
 }
@@ -209,18 +237,29 @@ pub struct FunctionIndex {
 }
 
 impl FunctionIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+	}
+
 	/// Get or create functions map for a file.
 	pub fn get_or_create(&self, path: PathSymbol) -> RefMut<'_, PathSymbol, HashMap<Symbol<Function>, Arc<Function>>> {
 		self.inner.entry(path).or_default()
 	}
 
 	/// Get functions for a file (read-only).
-	pub fn get(&self, path: &PathSymbol) -> Option<dashmap::mapref::one::Ref<'_, PathSymbol, HashMap<Symbol<Function>, Arc<Function>>>> {
+	pub fn get(
+		&self,
+		path: &PathSymbol,
+	) -> Option<dashmap::mapref::one::Ref<'_, PathSymbol, HashMap<Symbol<Function>, Arc<Function>>>> {
 		self.inner.get(path)
 	}
 
 	/// Try to get a mutable reference to functions for a file.
-	pub fn try_get_mut(&self, path: &PathSymbol) -> TryResult<RefMut<'_, PathSymbol, HashMap<Symbol<Function>, Arc<Function>>>> {
+	pub fn try_get_mut(
+		&self,
+		path: &PathSymbol,
+	) -> TryResult<RefMut<'_, PathSymbol, HashMap<Symbol<Function>, Arc<Function>>>> {
 		self.inner.try_get_mut(path)
 	}
 
@@ -247,7 +286,7 @@ impl FunctionIndex {
 
 	/// Clear functions for a file (used when re-indexing).
 	pub fn clear_file(&self, path: &PathSymbol) {
-		if let Some(mut entry) = self.inner.get_mut(path) {
+		if let Some(mut entry) = self.inner.try_get_mut(path).expect(format_loc!("deadlock")) {
 			entry.clear();
 		}
 	}
@@ -265,20 +304,24 @@ impl FunctionIndex {
 
 	/// Look up a function by name in a file specified by its path string.
 	/// Returns the PathSymbol and function if found.
-	pub fn find_in_file(&self, file_path: &std::path::Path, name: &Symbol<Function>) -> Option<(PathSymbol, Arc<Function>)> {
+	pub fn find_in_file(
+		&self,
+		file_path: &std::path::Path,
+		name: &Symbol<Function>,
+	) -> Option<(PathSymbol, Arc<Function>)> {
 		for entry in self.inner.iter() {
 			// Compare the full path
-			if entry.key().to_path() == file_path {
-				if let Some(func) = entry.value().get(name) {
-					return Some((*entry.key(), Arc::clone(func)));
-				}
+			if entry.key().to_path() == file_path
+				&& let Some(func) = entry.value().get(name)
+			{
+				return Some((*entry.key(), Arc::clone(func)));
 			}
 		}
 		None
 	}
 }
 
-#[derive(Deref, DerefMut, Clone, Debug)]
+#[derive(Deref, DerefMut, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TrackedMinLoc {
 	#[deref]
 	#[deref_mut]
@@ -291,14 +334,22 @@ pub struct TrackedMinLoc {
 impl From<MinLoc> for TrackedMinLoc {
 	#[inline]
 	fn from(inner: MinLoc) -> Self {
-		Self { inner, active: true, calls_super: false }
+		Self {
+			inner,
+			active: true,
+			calls_super: false,
+		}
 	}
 }
 
 impl TrackedMinLoc {
 	/// Create a new TrackedMinLoc with calls_super information
 	pub fn with_super(inner: MinLoc, calls_super: bool) -> Self {
-		Self { inner, active: true, calls_super }
+		Self {
+			inner,
+			active: true,
+			calls_super,
+		}
 	}
 }
 
@@ -348,15 +399,10 @@ impl Field {
 }
 
 impl Method {
-	pub fn add_override(
-		self: &mut Arc<Self>,
-		location: MinLoc,
-		top_level_scope: Option<Range>,
-		calls_super: bool,
-	) {
+	pub fn add_override(self: &mut Arc<Self>, location: MinLoc, top_level_scope: Option<Range>, calls_super: bool) {
 		let self_ = Arc::make_mut(self);
 		let tracked_loc = TrackedMinLoc::with_super(location.clone(), calls_super);
-		
+
 		let Some((idx, _)) = self_
 			.locations
 			.iter()
@@ -512,6 +558,13 @@ impl Display for ModelLocation {
 }
 
 impl ModelIndex {
+	/// Forgets everything, see [`Index::clear`](crate::index::Index::clear).
+	pub fn clear(&self) {
+		self.inner.clear();
+		if let Ok(mut by_prefix) = self.by_prefix.write() {
+			*by_prefix = Default::default();
+		}
+	}
 	/// Shadows [`DashMap::try_get_mut`]: tolerates short contention from parallel request handlers,
 	/// and only reports [`TryResult::Locked`] for a lock that stays held (a genuine deadlock).
 	pub fn try_get_mut<Q>(&self, model: &Q) -> TryResult<RefMut<'_, ModelName, ModelEntry>>
@@ -572,7 +625,7 @@ query! {
 /// Uses AST traversal to avoid false positives from comments or strings.
 fn has_super_call(body: Node, source: &[u8]) -> bool {
 	let mut cursor = body.walk();
-	
+
 	// DFS through the body looking for call nodes with super
 	let mut stack = vec![body];
 	while let Some(node) = stack.pop() {
@@ -580,32 +633,26 @@ fn has_super_call(body: Node, source: &[u8]) -> bool {
 			// Check if this is a super() call
 			if let Some(func) = node.child_by_field_name("function") {
 				// super() - direct call
-				if func.kind() == "identifier" {
-					if let Ok(name) = func.utf8_text(source) {
-						if name == "super" {
-							return true;
-						}
-					}
+				if func.kind() == "identifier"
+					&& let Ok(name) = func.utf8_text(source)
+					&& name == "super"
+				{
+					return true;
 				}
 				// super(...).method() - attribute access on super call
-				if func.kind() == "attribute" {
-					if let Some(obj) = func.child_by_field_name("object") {
-						if obj.kind() == "call" {
-							if let Some(inner_func) = obj.child_by_field_name("function") {
-								if inner_func.kind() == "identifier" {
-									if let Ok(name) = inner_func.utf8_text(source) {
-										if name == "super" {
-											return true;
-										}
-									}
-								}
-							}
-						}
-					}
+				if func.kind() == "attribute"
+					&& let Some(obj) = func.child_by_field_name("object")
+					&& obj.kind() == "call"
+					&& let Some(inner_func) = obj.child_by_field_name("function")
+					&& inner_func.kind() == "identifier"
+					&& let Ok(name) = inner_func.utf8_text(source)
+					&& name == "super"
+				{
+					return true;
 				}
 			}
 		}
-		
+
 		// Add children to stack for traversal
 		cursor.reset(node);
 		if cursor.goto_first_child() {
@@ -617,7 +664,7 @@ fn has_super_call(body: Node, source: &[u8]) -> bool {
 			}
 		}
 	}
-	
+
 	false
 }
 
@@ -626,12 +673,12 @@ fn has_super_call(body: Node, source: &[u8]) -> bool {
 pub fn parse_selection_list(list_node: Node, contents: &str) -> Option<Vec<SelectionChoice>> {
 	let mut choices = Vec::new();
 	let mut cursor = list_node.walk();
-	
+
 	for child in list_node.named_children(&mut cursor) {
 		if child.kind() == "tuple" {
 			let mut tuple_cursor = child.walk();
 			let mut children = child.named_children(&mut tuple_cursor);
-			
+
 			// Get first element (value)
 			let value_node = children.next()?;
 			if value_node.kind() != "string" {
@@ -639,7 +686,7 @@ pub fn parse_selection_list(list_node: Node, contents: &str) -> Option<Vec<Selec
 			}
 			let value = &contents[value_node.byte_range()];
 			let value = value.trim_matches(|c| c == '"' || c == '\'');
-			
+
 			// Get second element (label) - optional for selection_add singletons
 			let label = if let Some(label_node) = children.next() {
 				if label_node.kind() == "string" {
@@ -651,16 +698,12 @@ pub fn parse_selection_list(list_node: Node, contents: &str) -> Option<Vec<Selec
 			} else {
 				value // Singleton tuple: ('value',) - use value as label
 			};
-			
+
 			choices.push((ImStr::from(value), ImStr::from(label)));
 		}
 	}
-	
-	if choices.is_empty() {
-		None
-	} else {
-		Some(choices)
-	}
+
+	if choices.is_empty() { None } else { Some(choices) }
 }
 
 /// Resolve a variable reference to a list in the same file.
@@ -669,11 +712,11 @@ fn resolve_selection_variable(var_name: &str, ast: &tree_sitter::Tree, contents:
 	let query = ModuleLevelLists::query();
 	let mut cursor = QueryCursor::new();
 	let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
-	
+
 	while let Some(match_) = matches.next() {
 		let mut name_node = None;
 		let mut list_node = None;
-		
+
 		for capture in match_.captures {
 			match ModuleLevelLists::from(capture.index) {
 				Some(ModuleLevelLists::Name) => name_node = Some(capture.node),
@@ -681,7 +724,7 @@ fn resolve_selection_variable(var_name: &str, ast: &tree_sitter::Tree, contents:
 				None => {}
 			}
 		}
-		
+
 		if let (Some(name), Some(list)) = (name_node, list_node) {
 			let name_str = &contents[name.byte_range()];
 			if name_str == var_name {
@@ -689,7 +732,7 @@ fn resolve_selection_variable(var_name: &str, ast: &tree_sitter::Tree, contents:
 			}
 		}
 	}
-	
+
 	None
 }
 
@@ -881,14 +924,14 @@ impl ModelIndex {
 							Some(ModelProperties::Field) => {
 								field = Some(capture.node);
 							}
-						Some(ModelProperties::Type) => {
-							type_ = Some(capture.node.byte_range());
-							let type_str = &contents[capture.node.byte_range()];
-							// TODO: fields.Reference
-							is_relational = matches!(type_str, "One2many" | "Many2one" | "Many2many");
-							is_selection = type_str == "Selection";
-							is_properties = type_str == "Properties";
-						}
+							Some(ModelProperties::Type) => {
+								type_ = Some(capture.node.byte_range());
+								let type_str = &contents[capture.node.byte_range()];
+								// TODO: fields.Reference
+								is_relational = matches!(type_str, "One2many" | "Many2one" | "Many2many");
+								is_selection = type_str == "Selection";
+								is_properties = type_str == "Properties";
+							}
 							Some(ModelProperties::Relation) => {
 								if is_relational {
 									relation = Some(capture.node.byte_range().shrink(1));
@@ -904,15 +947,15 @@ impl ModelIndex {
 									selection_var = Some(&contents[capture.node.byte_range()]);
 								}
 							}
-						Some(ModelProperties::Arg) => match &contents[capture.node.byte_range()] {
-							"comodel_name" if is_relational => kwarg = Some(Kwargs::ComodelName),
-							"help" => kwarg = Some(Kwargs::Help),
-							"related" => kwarg = Some(Kwargs::Related),
-							"selection" if is_selection => kwarg = Some(Kwargs::Selection),
-							"selection_add" if is_selection => kwarg = Some(Kwargs::SelectionAdd),
-							"definition" if is_properties => kwarg = Some(Kwargs::Definition),
-							_ => kwarg = None,
-						},
+							Some(ModelProperties::Arg) => match &contents[capture.node.byte_range()] {
+								"comodel_name" if is_relational => kwarg = Some(Kwargs::ComodelName),
+								"help" => kwarg = Some(Kwargs::Help),
+								"related" => kwarg = Some(Kwargs::Related),
+								"selection" if is_selection => kwarg = Some(Kwargs::Selection),
+								"selection_add" if is_selection => kwarg = Some(Kwargs::SelectionAdd),
+								"definition" if is_properties => kwarg = Some(Kwargs::Definition),
+								_ => kwarg = None,
+							},
 							Some(ModelProperties::Value) => match kwarg {
 								Some(Kwargs::ComodelName) => {
 									if capture.node.kind() == "string" {
@@ -929,21 +972,21 @@ impl ModelIndex {
 										related = Some(capture.node.byte_range().shrink(1));
 									}
 								}
-							Some(Kwargs::Selection) | Some(Kwargs::SelectionAdd) => {
-								// selection= or selection_add= keyword argument
-								if capture.node.kind() == "list" {
-									selection_list = Some(capture.node);
-								} else if capture.node.kind() == "identifier" {
-									selection_var = Some(&contents[capture.node.byte_range()]);
+								Some(Kwargs::Selection) | Some(Kwargs::SelectionAdd) => {
+									// selection= or selection_add= keyword argument
+									if capture.node.kind() == "list" {
+										selection_list = Some(capture.node);
+									} else if capture.node.kind() == "identifier" {
+										selection_var = Some(&contents[capture.node.byte_range()]);
+									}
 								}
-							}
-							Some(Kwargs::Definition) => {
-								// definition= for Properties fields
-								if capture.node.kind() == "string" {
-									definition = Some(capture.node.byte_range().shrink(1));
+								Some(Kwargs::Definition) => {
+									// definition= for Properties fields
+									if capture.node.kind() == "string" {
+										definition = Some(capture.node.byte_range().shrink(1));
+									}
 								}
-							}
-							None => {}
+								None => {}
 							},
 							Some(ModelProperties::Method) => {
 								method_name = Some(capture.node);
@@ -979,23 +1022,21 @@ impl ModelIndex {
 							}
 							FieldKind::Value
 						};
-						
+
 						// Parse selection choices
 						let choices = if is_selection {
 							if let Some(list_node) = selection_list {
-								parse_selection_list(list_node, &contents)
-									.map(|v| v.into())
+								parse_selection_list(list_node, &contents).map(|v| v.into())
 							} else if let Some(var_name) = selection_var {
 								// Try to resolve variable reference
-								resolve_selection_variable(var_name, &ast, &contents)
-									.map(|v| v.into())
+								resolve_selection_variable(var_name, &ast, &contents).map(|v| v.into())
 							} else {
 								None
 							}
 						} else {
 							None
 						};
-						
+
 						let type_ = _I(type_str);
 						let definition = definition.map(|r| contents[r].into());
 						fields.push((
@@ -1081,6 +1122,11 @@ impl ModelIndex {
 					for (name, field) in fields {
 						properties_set.insert(_R(*name).as_bytes(), PropertyKind::Field);
 						match out_fields.entry(*name) {
+							// Diamond inheritance (nearly every model reaches `base` through several
+							// mixins) delivers the very same property more than once. Merging it with
+							// itself changes nothing, but `merge` would first un-share it via
+							// `Arc::make_mut`: a private deep copy per inheriting model.
+							Entry::Occupied(old_field) if Arc::ptr_eq(old_field.get(), field) => {}
 							Entry::Occupied(mut old_field) => {
 								old_field.get_mut().merge(field);
 							}
@@ -1094,6 +1140,7 @@ impl ModelIndex {
 					for (name, method) in methods {
 						properties_set.insert(_R(*name).as_bytes(), PropertyKind::Method);
 						match out_methods.entry(*name) {
+							Entry::Occupied(old_method) if Arc::ptr_eq(old_method.get(), method) => {}
 							Entry::Occupied(mut old_method) => {
 								old_method.get_mut().merge(method);
 							}
@@ -1160,7 +1207,8 @@ impl ModelIndex {
 			out_methods.len(),
 			t0.elapsed().as_millis(),
 		);
-		let mut entry = self.try_get_mut(&model).expect(format_loc!("deadlock")).unwrap();
+		// gone if the index was rebuilt meanwhile (another checkout was opened)
+		let mut entry = self.try_get_mut(&model).expect(format_loc!("deadlock"))?;
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
 		entry.properties_by_prefix = properties_set;

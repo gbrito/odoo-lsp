@@ -37,7 +37,9 @@ pub(super) async fn gather_defines(file: PathBuf, index: Arc<DefineIndex>) -> an
 	let file = _I(file.to_string_lossy());
 
 	let mut parser = js_parser();
-	let ast = parser.parse(&contents, None).expect(&format_loc!("AST not parsed for {:?}", file));
+	let ast = parser
+		.parse(&contents, None)
+		.expect(&format_loc!("AST not parsed for {:?}", file));
 	let query = OdooDefines::query();
 	let mut cursor = QueryCursor::new();
 
