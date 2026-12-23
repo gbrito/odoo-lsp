@@ -75,9 +75,12 @@ thread_local! {
 struct Evaluating;
 
 impl Evaluating {
+	/// How many may lead to one another: each takes its part of the stack.
+	const MAX_NESTED: usize = 100;
+
 	fn enter(callable: Callable) -> Option<Self> {
 		EVALUATING.with_borrow_mut(|evaluating| {
-			if evaluating.contains(&callable) {
+			if evaluating.len() >= Self::MAX_NESTED || evaluating.contains(&callable) {
 				return None;
 			}
 			evaluating.push(callable);
@@ -555,21 +558,14 @@ impl Index {
 		current_path: Option<PathSymbol>,
 	) -> Option<(TypeId, Scope)> {
 		// Phase 1: Determine the scope.
-		let (self_type, fn_scope, self_param) = determine_scope(root, contents, range.start.0)?;
+		let (class, fn_scope, self_param) = match method_at(root, contents, range.start.0) {
+			Some((class, method, self_param)) => (Some(class), method, self_param),
+			None => (None, plain_function_at(root, range.start.0)?, ""),
+		};
+		let self_type = class.and_then(|class| model_name_of_class(class, contents));
 
 		// Phase 1.5: Parse imports from the file
-		// We need to parse from the module root, not from the class/function scope
-		let module_root = {
-			let mut node = root;
-			while node.kind() != "module" {
-				match node.parent() {
-					Some(parent) => node = parent,
-					None => break,
-				}
-			}
-			node
-		};
-		let imports = Arc::new(parse_imports(module_root, contents));
+		let imports = self.imports_of(root, contents);
 
 		// Phase 2: Build the scope up to offset
 		// What contributes to a method scope's variables?
@@ -582,6 +578,13 @@ impl Index {
 		let self_type = self_type.map(|type_| &contents[type_.byte_range().shrink(1)]);
 		scope.current_path = current_path;
 		scope.imports = Some(imports);
+		if let (Some(class), None) = (class, self_type) {
+			scope.own_method = Some(Arc::new(scope::OwnMethod {
+				self_param: self_param.into(),
+				method: fn_scope.byte_range(),
+				class: class.byte_range(),
+			}));
+		}
 		if let Some(self_type) = self_type {
 			scope.insert(self_param.to_string(), Type::Model(self_type.into()));
 			scope.super_ = Some(self_param.into());
@@ -980,6 +983,10 @@ impl Index {
 				if key == "request" {
 					return Some(_T!(Type::HttpRequest));
 				}
+				// the argument of a hook, or the global of a script
+				if key == "env" {
+					return Some(_T!(Type::Env));
+				}
 				None
 			}
 			"assignment" => {
@@ -1249,8 +1256,12 @@ impl Index {
 		}
 
 		let Some(func) = self.type_of(func, scope, contents) else {
-			let class = class::plain_class_of_self(func.child_by_field_name("object")?, contents)?;
+			let object = func.child_by_field_name("object")?;
 			let method = &contents[func.child_by_field_name("attribute")?.byte_range()];
+			if let Some(known) = self.known_on_self(object, &format!("{method}()"), scope, contents) {
+				return Some(known);
+			}
+			let class = class::plain_class_of_self(object, contents)?;
 			return self.plain_class_method_rtype(class, contents, scope.current_path, method);
 		};
 		match _TR!(func) {
@@ -1527,6 +1538,9 @@ impl Index {
 		let rhs = attribute.python_nth_named_child::<1>()?;
 		let attrname = &contents[rhs.byte_range()];
 		let Some(lhsid) = self.type_of(lhs, scope, contents) else {
+			if let Some(known) = self.known_on_self(lhs, attrname, scope, contents) {
+				return Some(known);
+			}
 			let class = class::plain_class_of_self(lhs, contents)?;
 			return self.plain_class_attribute(class, contents, scope.current_path, attrname);
 		};
@@ -2428,27 +2442,67 @@ pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Box<[Fu
 	)
 }
 
+/// The function around `offset` that is in no other and in no class: a hook, the `migrate` of a
+/// script.
+fn plain_function_at(node: Node<'_>, offset: usize) -> Option<Node<'_>> {
+	let mut function = None;
+	let mut outer = Some(deepest_node_at(node, offset));
+	while let Some(current) = outer {
+		match current.kind() {
+			"function_definition" => function = Some(current),
+			"class_definition" => return None,
+			_ => {}
+		}
+		outer = current.parent();
+	}
+	function
+}
+
 pub fn determine_scope<'out, 'node>(
 	node: Node<'node>,
 	contents: &'out str,
 	offset: usize,
 ) -> Option<(Option<Node<'node>>, Node<'node>, &'out str)> {
-	let mut fn_scope = deepest_node_at(node, offset);
-	while !(fn_scope.kind() == "function_definition" && is_method_of_class(fn_scope)) {
-		fn_scope = fn_scope.parent()?;
-	}
+	let (class, method, self_param) = method_at(node, contents, offset)?;
+	Some((model_name_of_class(class, contents), method, self_param))
+}
 
-	let self_param = dig!(fn_scope, :parameters.identifier)?;
-	let mut class = fn_scope.parent()?;
-	while class.kind() != "class_definition" {
-		class = class.parent()?;
+/// The class and method around `offset`, and what the method calls `self`. Goes down from `node`
+/// once: looking for the parent of a node does so for each.
+fn method_at<'out, 'node>(
+	node: Node<'node>,
+	contents: &'out str,
+	offset: usize,
+) -> Option<(Node<'node>, Node<'node>, &'out str)> {
+	let mut path = vec![];
+	// `node` may be part of a class itself
+	let mut outer = node.parent();
+	while let Some(parent) = outer {
+		path.insert(0, parent);
+		outer = parent.parent();
 	}
-
-	Some((
-		model_name_of_class(class, contents),
-		fn_scope,
-		&contents[self_param.byte_range()],
-	))
+	path.push(node);
+	'descend: while let Some(&deepest) = path.last() {
+		for child in deepest.named_children(&mut deepest.walk()) {
+			if child.byte_range().contains_end(offset) {
+				path.push(child);
+				continue 'descend;
+			}
+		}
+		break;
+	}
+	let (class, method) = (0..path.len()).rev().find_map(|at| {
+		let owner = path[..at]
+			.iter()
+			.rposition(|node| node.kind() != "decorated_definition")?;
+		let class = path[..owner].last()?;
+		(path[at].kind() == "function_definition"
+			&& path[owner].kind() == "block"
+			&& class.kind() == "class_definition")
+			.then_some((*class, path[at]))
+	})?;
+	let self_param = dig!(method, :parameters.identifier)?;
+	Some((class, method, &contents[self_param.byte_range()]))
 }
 
 #[cfg(test)]

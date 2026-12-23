@@ -142,6 +142,11 @@ pub struct Index {
 	/// Types of what classes that are no models keep on `self`, by a hash of the class
 	#[default(_code = "Cache::new(16384)")]
 	pub(crate) class_types: Cache<u64, Option<crate::analyze::TypeId>>,
+	/// How often what [`class_types`](Self::class_types) depends on has changed.
+	pub(crate) class_types_age: std::sync::atomic::AtomicUsize,
+	/// What Python files import, by a hash of the file
+	#[default(_code = "Cache::new(1024)")]
+	pub(crate) imports: Cache<u64, Arc<crate::analyze::ImportMap>>,
 	/// Call graph for call hierarchy support
 	pub call_graph: crate::call_graph::CallGraph,
 }
@@ -231,6 +236,11 @@ impl Index {
 		self.ast_cache.invalidate_all();
 		self.class_types.invalidate_all();
 		self.call_graph.clear();
+	}
+	/// To be called when a file or a model changed: the type of what a class keeps on `self` may
+	/// come from any of them.
+	pub(crate) fn forget_class_types(&self) {
+		self.class_types_age.fetch_add(1, Relaxed);
 	}
 	pub fn delete_marked_entries(&self) {
 		self.records.retain(|_, record| !record.deleted);
@@ -999,6 +1009,7 @@ impl Index {
 			for module_key in claimed {
 				self.loading_modules.remove(&module_key);
 			}
+			self.forget_class_types();
 			self.modules_indexed.notify_waiters();
 		});
 

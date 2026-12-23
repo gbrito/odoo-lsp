@@ -869,6 +869,7 @@ impl ModelIndex {
 		}
 		let t0 = std::time::Instant::now();
 		let locations = entry.base.iter().chain(&entry.descendants).cloned().collect::<Vec<_>>();
+		let gathered_from = (entry.base.is_some(), entry.descendants.len());
 
 		let query = ModelProperties::query();
 		let iter = locations
@@ -1203,6 +1204,13 @@ impl ModelIndex {
 		);
 		// gone if the index was rebuilt meanwhile (another checkout was opened)
 		let mut entry = self.try_get_mut(&model).expect(format_loc!("deadlock"))?;
+		if gathered_from != (entry.base.is_some(), entry.descendants.len()) {
+			// a module that extends it was loaded meanwhile: all over, or its part is never seen
+			entry.fields = None;
+			entry.methods = None;
+			drop(entry);
+			return self.populate_properties(model, &[]);
+		}
 		entry.fields = Some(out_fields);
 		entry.methods = Some(out_methods);
 		entry.properties_by_prefix = properties_set;

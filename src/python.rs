@@ -341,6 +341,7 @@ impl Backend {
 		old_rope: Option<Rope>,
 	) -> anyhow::Result<()> {
 		let parser = python_parser();
+		self.index.forget_class_types();
 		self.update_ast(text, uri, rope, old_rope, parser)
 	}
 

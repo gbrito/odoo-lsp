@@ -5,6 +5,7 @@
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::*;
 
@@ -234,6 +235,29 @@ impl Index {
 		(self.roots.iter()).find_map(|root| Some(root.key().join(root.get(&module)?.path.as_str())))
 	}
 
+	fn class_key(&self, class: &str, path: Option<PathSymbol>, what: &str) -> u64 {
+		let mut hasher = DefaultHasher::new();
+		class.hash(&mut hasher);
+		path.hash(&mut hasher);
+		what.hash(&mut hasher);
+		self.class_types_age.load(Relaxed).hash(&mut hasher);
+		hasher.finish()
+	}
+
+	/// The type of `what` on `object` if that is the `self` of the method `scope` is of, and it has
+	/// been worked out before. Saves looking for the class, which is slow in a long file.
+	pub(super) fn known_on_self(&self, object: Node<'_>, what: &str, scope: &Scope, contents: &str) -> Option<TypeId> {
+		let own = scope.own_method.as_ref()?;
+		let place = object.byte_range();
+		if object.kind() != "identifier"
+			|| contents[place.clone()] != *own.self_param
+			|| !(own.method.start <= place.start && place.end <= own.method.end)
+		{
+			return None;
+		}
+		(self.class_types).get(&self.class_key(contents.get(own.class.clone())?, scope.current_path, what))?
+	}
+
 	/// `find`, remembered for as long as the text of `class` is the same.
 	fn once_per_class(
 		&self,
@@ -243,11 +267,7 @@ impl Index {
 		what: &str,
 		find: impl FnOnce() -> Option<TypeId>,
 	) -> Option<TypeId> {
-		let mut hasher = DefaultHasher::new();
-		contents[class.byte_range()].hash(&mut hasher);
-		path.hash(&mut hasher);
-		what.hash(&mut hasher);
-		let key = hasher.finish();
+		let key = self.class_key(&contents[class.byte_range()], path, what);
 		if let Some(known) = self.class_types.get(&key) {
 			return known;
 		}
@@ -352,8 +372,21 @@ impl Index {
 	fn scope_of_file(&self, node: Node<'_>, contents: &str, path: Option<PathSymbol>) -> Scope {
 		let mut scope = Scope::default();
 		scope.current_path = path;
-		scope.imports = Some(Arc::new(parse_imports(root_of(node), contents)));
+		scope.imports = Some(self.imports_of(node, contents));
 		scope
+	}
+
+	/// What the file `node` is in imports.
+	pub(super) fn imports_of(&self, node: Node<'_>, contents: &str) -> Arc<ImportMap> {
+		let mut hasher = DefaultHasher::new();
+		contents.hash(&mut hasher);
+		let key = hasher.finish();
+		if let Some(known) = self.imports.get(&key) {
+			return known;
+		}
+		let imports = Arc::new(parse_imports(root_of(node), contents));
+		self.imports.insert(key, imports.clone());
+		imports
 	}
 
 	/// `path` parsed, from the cache if it has not changed since.

@@ -29,6 +29,15 @@ pub struct Scope {
 	pub current_path: Option<PathSymbol>,
 	/// Import map for the current file, shared across all scopes.
 	pub imports: Option<Arc<ImportMap>>,
+	/// The method the scope is of, if its class is no model.
+	pub(super) own_method: Option<Arc<OwnMethod>>,
+}
+
+/// A method and its class, both by their bytes in the file.
+pub(super) struct OwnMethod {
+	pub self_param: ImStr,
+	pub method: core::ops::Range<usize>,
+	pub class: core::ops::Range<usize>,
 }
 
 impl Debug for Scope {
@@ -73,6 +82,7 @@ impl Scope {
 		}
 		// Always inherit the current path and imports
 		self.current_path = parent.current_path;
+		self.own_method = parent.own_method.clone();
 		self.imports = parent.imports.clone();
 	}
 	pub fn exit(&mut self) {
