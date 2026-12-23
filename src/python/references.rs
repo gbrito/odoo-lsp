@@ -464,7 +464,7 @@ pub(crate) struct PropertyUse {
 }
 
 /// The start of each `name` in `scope` of `contents` that is a whole name, as in a field path.
-fn names_in(contents: &str, scope: core::ops::Range<usize>, name: &str) -> Vec<usize> {
+pub(crate) fn names_in(contents: &str, scope: core::ops::Range<usize>, name: &str) -> Vec<usize> {
 	let is_name_char = |c: char| c.is_alphanumeric() || c == '_';
 	let Some(text) = contents.get(scope.clone()) else {
 		return vec![];

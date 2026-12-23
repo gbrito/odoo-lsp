@@ -18,7 +18,7 @@ use crate::analyze::{Scope, Type, normalize, type_cache};
 use crate::component::{ComponentTemplate, PropType};
 use crate::index::{Index, ModuleName};
 use crate::model::{Field, FieldKind, ModelName, PropertyKind};
-use crate::python::{PropertyUse, PyCompletions};
+use crate::python::{PropertyUse, PyCompletions, names_in};
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
 use crate::{ImStr, errloc, format_loc, some, utils::*};
@@ -520,7 +520,8 @@ impl Backend {
 		Ok(false)
 	}
 	/// Uses of the field or method `prop` of one of `family` in an XML file: `<field name>` in
-	/// records and view archs and `<button name>`, resolved like go-to-definition.
+	/// records and view archs, `<button name>` and the expressions and field names in the
+	/// attributes of a view, resolved like go-to-definition.
 	pub(crate) fn xml_property_uses_in(
 		&self,
 		file: &Path,
@@ -533,33 +534,27 @@ impl Backend {
 		};
 		let current_module = self.index.find_module_of(file);
 		let rope = Rope::from_str(contents);
+		let default = format!("default_{prop}");
 		let mut uses = vec![];
 		for record in record_spans(contents) {
 			let text = &contents[record.clone()];
-			let quoted = |&(start, _): &(usize, &str)| {
-				matches!(text[..start].chars().next_back(), Some('"' | '\''))
-					&& matches!(text[start + prop.len()..].chars().next(), Some('"' | '\''))
-			};
-			let candidates = text.match_indices(prop).filter(quoted).collect::<Vec<_>>();
+			let mut candidates = names_in(text, 0..text.len(), prop);
+			// {'default_x': ..}
+			candidates.extend(
+				(names_in(text, 0..text.len(), &default))
+					.into_iter()
+					.map(|start| start + "default_".len()),
+			);
 			if candidates.is_empty() {
 				continue;
 			}
 			let slice = Rope::from_str(text);
-			for (start, _) in candidates {
+			for start in candidates {
 				let mut reader = Tokenizer::from(text);
 				let Ok(refs) = self.index.gather_refs(ByteOffset(start), &mut reader, slice.slice(..)) else {
 					continue;
 				};
-				let (Some((name, _)), Some(RefKind::PropertyName(access) | RefKind::MethodName(access))) =
-					(refs.ref_at_cursor.clone(), &refs.ref_kind)
-				else {
-					continue;
-				};
-				if name != prop {
-					continue;
-				}
-				let model_filter = self.xml_model_filter(&refs, current_module);
-				let Some((needle, model)) = self.xml_property_target(name, access, model_filter.as_deref()) else {
+				let Some((needle, model)) = self.xml_property_at(&refs, current_module) else {
 					continue;
 				};
 				if needle == prop && family.contains(&ModelName::from(model)) {
@@ -594,6 +589,28 @@ impl Backend {
 		}
 		refs.model_filter.clone()
 	}
+	/// The field or method named at the cursor `refs` were gathered for, and its model.
+	fn xml_property_at(&self, refs: &XmlRefs, current_module: Option<ModuleName>) -> Option<(String, Spur)> {
+		let (value, _) = refs.ref_at_cursor.as_ref()?;
+		match refs.ref_kind.as_ref()? {
+			RefKind::PropertyName(access) | RefKind::MethodName(access) => {
+				self.xml_property_target(value, access, self.xml_model_filter(refs, current_module).as_deref())
+			}
+			RefKind::PyExpr(offset) => {
+				let expression = refs.expression.as_ref()?;
+				let path = expression_path(value, *offset, expression)?;
+				let model = match &expression.model {
+					Some(model) => model.clone(),
+					None => self.xml_model_filter(refs, current_module)?.into_iter().next()?,
+				};
+				let mut model = _I(&model);
+				let mut needle = path.as_str();
+				self.index.models.resolve_mapped(&mut model, &mut needle, None).ok()?;
+				Some((needle.to_string(), model))
+			}
+			_ => None,
+		}
+	}
 	/// The name and model of the field or method a `<field name>` (or `<button name>`) refers to,
 	/// `access` being the relational fields it is nested in.
 	pub(crate) fn xml_property_target(
@@ -623,6 +640,11 @@ impl Backend {
 		let mut reader = Tokenizer::from(slice_str.as_ref());
 		let refs = self.index.gather_refs(cursor_by_char, &mut reader, slice)?;
 		let current_module = uri.to_file_path().and_then(|path| self.index.find_module_of(&path));
+		if refs.expression.is_some()
+			&& let Some((needle, model)) = self.xml_property_at(&refs, current_module)
+		{
+			return self.index.jump_def_property_name(&needle, _R(model));
+		}
 		let model_filter = self.xml_model_filter(&refs, current_module);
 		let XmlRefs {
 			ref_at_cursor,
@@ -709,6 +731,11 @@ impl Backend {
 		let mut reader = Tokenizer::from(slice_str.as_ref());
 		let refs = self.index.gather_refs(cursor_by_char, &mut reader, slice)?;
 		let current_module = self.index.find_module_of(&path);
+		if refs.expression.is_some()
+			&& let Some((prop, model)) = self.xml_property_at(&refs, current_module)
+		{
+			return self.property_references(&path, _R(model), &prop);
+		}
 		let model_filter = self.xml_model_filter(&refs, current_module);
 		let XmlRefs {
 			ref_at_cursor: cursor_value,
@@ -816,14 +843,20 @@ impl Backend {
 		let (slice, offset_at_cursor, relative_offset) = self.record_slice(rope, uri, position)?;
 		let slice_str = Cow::from(slice);
 		let mut reader = Tokenizer::from(slice_str.as_ref());
+		let refs = self.index.gather_refs(offset_at_cursor, &mut reader, slice)?;
+		if refs.expression.is_some()
+			&& let Some((needle, model)) = self.xml_property_at(&refs, self.index.find_module_of(&path))
+			&& let Some(hover) = self.index.hover_property_name(&needle, _R(model), None)?
+		{
+			return Ok(Some(hover));
+		}
 		let XmlRefs {
 			ref_at_cursor,
 			ref_kind,
 			model_filter,
 			scope,
-			arch_model: _,
-			inherit_view: _,
-		} = self.index.gather_refs(offset_at_cursor, &mut reader, slice)?;
+			..
+		} = refs;
 
 		let Some((mut needle, ref_range)) = ref_at_cursor else {
 			// No semantic ref at the cursor — try schema (RNG) documentation for
@@ -1600,6 +1633,7 @@ impl Index {
 			scope,
 			arch_model,
 			inherit_view: _,
+			expression: _,
 		} = self.gather_refs(offset_at_cursor, reader, rope)?;
 		let (Some((value, value_range)), Some(record_field)) = (ref_at_cursor, ref_kind) else {
 			return Ok(None);
@@ -1800,6 +1834,8 @@ impl Index {
 		let mut config_parameter_record = false;
 		// <record model="ir.actions.server">
 		let mut server_action = false;
+		// <record model="ir.rule">
+		let mut record_rule = false;
 		let mut server_action_model = None::<StrSpan>;
 		let mut expect_model_id_ref = false;
 		let mut expect_code_string = false;
@@ -1811,11 +1847,28 @@ impl Index {
 		let mut set_value = attr_pair("t-set", "t-value");
 
 		struct FieldAccess<'a> {
-			field: StrSpan<'a>,
+			start: usize,
+			field: &'a str,
 			depth: u32,
+		}
+		/// The fields around an element at `depth`: one it is itself does not count.
+		fn outer<'a>(accesses: &[FieldAccess<'a>], depth: u32) -> Vec<(usize, &'a str)> {
+			(accesses.iter())
+				.filter(|access| access.depth < depth)
+				.map(|access| (access.start, access.field))
+				.collect()
 		}
 		let mut accesses: Vec<FieldAccess> = vec![];
 		let mut field_has_position = false;
+		let mut element = "";
+		let mut position = None::<&str>;
+		let mut xpath = None::<StrSpan>;
+		// <attribute name="invisible">..</attribute>, and the field whose attribute it is
+		let mut attribute_name = None::<&str>;
+		let mut attributes_of = None::<&str>;
+		// <field name="domain">..</field> of an action or a record rule
+		let mut expect_expression = None::<&str>;
+		let mut expression = None::<Expression>;
 
 		for token in reader {
 			match token {
@@ -1823,7 +1876,12 @@ impl Index {
 					expect_model_string = false;
 					expect_model_id_ref = false;
 					expect_code_string = false;
+					expect_expression = None;
 					field_has_position = false;
+					position = None;
+					xpath = None;
+					attribute_name = None;
+					element = local.as_str();
 					depth += 1;
 					match local.as_str() {
 						"field" => {
@@ -1854,6 +1912,73 @@ impl Index {
 						_ => {}
 					}
 				}
+				// <button invisible=.. />, <filter domain=.. context=.. />, <t t-if=.. />
+				Ok(Token::Attribute { local, value, .. })
+					if arch_mode
+						&& value.range().contains_end(offset_at_cursor)
+						&& is_view_expression(local.as_str()) =>
+				{
+					ref_at_cursor = Some((value.as_str(), value.range()));
+					ref_kind = Some(RefKind::PyExpr(offset_at_cursor.saturating_sub(value.start())));
+					expression = Some(Expression {
+						attribute: local.as_str(),
+						access: outer(&accesses, depth),
+						field: None,
+						model: None,
+					});
+				}
+				// <label for=.. />, <filter date=.. />, <list default_order=.. />
+				Ok(Token::Attribute { local, value, .. })
+					if arch_mode
+						&& value.range().contains_end(offset_at_cursor)
+						&& names_a_field(element, local.as_str()) =>
+				{
+					let mut access = outer(&accesses, depth);
+					let path = path_at(value.as_str(), offset_at_cursor.saturating_sub(value.start()));
+					if let Some((&(start, name), before)) = path.split_last() {
+						access.extend(before.iter().map(|&(start, name)| (value.start() + start, name)));
+						let start = value.start() + start;
+						ref_at_cursor = Some((name, start..start + name.len()));
+						ref_kind = Some(RefKind::PropertyName(access));
+					}
+				}
+				Ok(Token::Attribute { local, value, .. }) if arch_mode && element == "xpath" => match local.as_str() {
+					"position" => position = Some(value.as_str()),
+					"expr" => {
+						xpath = Some(value);
+						if value.range().contains_end(offset_at_cursor) {
+							let (before, name) =
+								xpath_name_at(value.as_str(), offset_at_cursor.saturating_sub(value.start()));
+							if let Some((start, name)) = name {
+								let start = value.start() + start;
+								let mut access = outer(&accesses, depth);
+								access.extend(before.into_iter().map(|(start, name)| (value.start() + start, name)));
+								ref_at_cursor = Some((name, start..start + name.len()));
+								ref_kind = Some(RefKind::PropertyName(access));
+							}
+						}
+					}
+					_ => {}
+				},
+				Ok(Token::Attribute { local, value, .. }) if arch_mode && element == "attribute" => {
+					match local.as_str() {
+						"name" => attribute_name = Some(value.as_str()),
+						"add" | "remove"
+							if value.range().contains_end(offset_at_cursor)
+								&& let Some(attribute) = attribute_name.filter(|name| is_view_expression(name)) =>
+						{
+							ref_at_cursor = Some((value.as_str(), value.range()));
+							ref_kind = Some(RefKind::PyExpr(offset_at_cursor.saturating_sub(value.start())));
+							expression = Some(Expression {
+								attribute,
+								access: outer(&accesses, depth),
+								field: attributes_of,
+								model: None,
+							});
+						}
+						_ => {}
+					}
+				}
 				// <field name=.. ref=.. />
 				Ok(Token::Attribute { local, value, .. }) if matches!(tag, Some(Tag::Field)) => {
 					let value_in_range = value.range().contains_end(offset_at_cursor);
@@ -1874,9 +1999,8 @@ impl Index {
 						"name" if value_in_range => {
 							ref_at_cursor = Some((value.as_str(), value.range()));
 							ref_kind = Some(RefKind::PropertyName(
-								accesses
-									.iter()
-									.map(|access| (access.field.start(), access.field.as_str()))
+								(accesses.iter())
+									.map(|access| (access.start, access.field))
 									.collect(),
 							));
 						}
@@ -1897,14 +2021,19 @@ impl Index {
 							// contents are an ir.config_parameter key
 							expect_config_parameter_key = true;
 						}
-						"name" if server_action && value.as_str() == "model_id" => {
-							// determines the evaluation model of the server action's code
+						"name" if (server_action || record_rule) && value.as_str() == "model_id" => {
+							// determines the evaluation model of the server action's code, or of the
+							// rule's domain
 							ref_kind = Some(RefKind::Ref(value.as_str()));
 							expect_model_id_ref = true;
 						}
 						"name" if server_action && value.as_str() == "code" => {
 							// contents are Python code evaluated on the server action's model
 							expect_code_string = true;
+						}
+						"name" if !arch_mode && matches!(value.as_str(), "domain" | "domain_force" | "context") => {
+							// contents are an expression on the action's or the rule's model
+							expect_expression = Some(value.as_str());
 						}
 						"name" if value.as_str() == "arch" => {
 							arch_mode = true;
@@ -1914,10 +2043,19 @@ impl Index {
 							// <field ref=.. name=.. />
 							ref_kind = Some(RefKind::Ref(value.as_str()));
 							if arch_mode && !field_has_position {
-								accesses.push(FieldAccess { field: value, depth });
+								accesses.push(FieldAccess {
+									start: value.start(),
+									field: value.as_str(),
+									depth,
+								});
 							}
 						}
 						"position" => {
+							position = Some(value.as_str());
+							// what is put inside a relational field is still in it
+							if value.as_str() == "inside" {
+								continue;
+							}
 							field_has_position = true;
 							match accesses.last() {
 								Some(access) if depth == access.depth => {
@@ -2004,6 +2142,7 @@ impl Index {
 						ref_kind = Some(RefKind::Model);
 					} else {
 						server_action = value.as_str() == "ir.actions.server";
+						record_rule = value.as_str() == "ir.rule";
 						config_parameter_record = value.as_str() == "ir.config_parameter";
 						model_filter = Some(vec![ImStr::from(value.as_str())]);
 					}
@@ -2142,6 +2281,29 @@ impl Index {
 						ref_kind = Some(RefKind::ConfigParameterKey);
 					}
 				}
+				Ok(Token::Text { text })
+					if text.range().contains_end(offset_at_cursor)
+						&& let Some(attribute) = attribute_name
+							.filter(|name| arch_mode && is_view_expression(name))
+							.or(expect_expression) =>
+				{
+					ref_at_cursor = Some((text.as_str(), text.range()));
+					ref_kind = Some(RefKind::PyExpr(offset_at_cursor.saturating_sub(text.start())));
+					expression = Some(Expression {
+						attribute,
+						access: outer(&accesses, depth),
+						field: attributes_of.filter(|_| arch_mode),
+						model: if arch_mode {
+							None
+						} else if record_rule {
+							(server_action_model.as_ref())
+								.and_then(|xmlid| self.model_of_ir_model_xmlid(xmlid.as_str()))
+								.map(|model| ImStr::from(_R(model)))
+						} else {
+							arch_model.map(|model| ImStr::from(model.as_str()))
+						},
+					});
+				}
 				Ok(Token::Text { text }) if expect_code_string => {
 					// keep the flag on: comments inside the field split the code into multiple text chunks
 					if text.range().contains_end(offset_at_cursor) {
@@ -2162,16 +2324,46 @@ impl Index {
 				Ok(Token::ElementEnd { end, span }) => {
 					foreach_as.reset();
 					set_value.reset();
+					if let Some(expression) = &mut expression
+						&& expression.field.is_none()
+						&& matches!(tag, Some(Tag::Field))
+						&& element == "field"
+					{
+						expression.field = field_name;
+					}
+					if matches!(end, ElementEnd::Open) && arch_mode {
+						let fields = xpath.map(|expr| (expr.start(), xpath_fields(expr.as_str())));
+						if position == Some("attributes") {
+							attributes_of = match &fields {
+								Some((_, fields)) => fields.last().filter(|field| field.last).map(|field| field.name),
+								None if element == "field" => field_name,
+								None => None,
+							};
+						}
+						// what an xpath adds next to a field is around it, not in it
+						let inside = position.is_none_or(|position| position == "inside");
+						if let Some((start, fields)) = fields {
+							accesses.extend(fields.into_iter().filter(|field| inside || !field.last).map(|field| {
+								FieldAccess {
+									start: start + field.start,
+									field: field.name,
+									depth,
+								}
+							}));
+						}
+					}
+					if !matches!(end, ElementEnd::Open) {
+						attribute_name = None;
+						expect_expression = None;
+					}
+					element = "";
 					if let ElementEnd::Close(..) | ElementEnd::Empty = end {
 						expect_code_string = false;
 						if depth == arch_depth {
 							arch_mode = false;
 						}
-						match accesses.last() {
-							Some(access) if access.depth == depth => {
-								accesses.pop();
-							}
-							_ => {}
+						while accesses.last().is_some_and(|access| access.depth == depth) {
+							accesses.pop();
 						}
 						if matches!(tag, Some(Tag::Button)) {
 							button_type = None;
@@ -2283,6 +2475,7 @@ impl Index {
 			ref_kind,
 			model_filter,
 			scope,
+			expression,
 			inherit_view: inherit_view.filter(|_| arch_mode && arch_model.is_none()),
 			arch_model: arch_model.map(|arch_model| ImStr::from(arch_model.as_str())),
 		})
@@ -2477,6 +2670,180 @@ struct XmlRefs<'a> {
 	arch_model: Option<ImStr>,
 	/// in the arch of a view without a target model, the view it inherits
 	inherit_view: Option<&'a str>,
+	/// where the [`RefKind::PyExpr`] at the cursor stands, if it is evaluated on records
+	expression: Option<Expression<'a>>,
+}
+
+/// Where a Python expression evaluated on the records of a model stands: in the arch of a view,
+/// or in the domain of an action or a record rule.
+#[derive(Debug)]
+struct Expression<'a> {
+	/// The attribute (or field of the record) it is the value of, like `invisible` or `domain`.
+	attribute: &'a str,
+	/// The relational fields of the view around it, outermost first.
+	access: Vec<(usize, &'a str)>,
+	/// The field the attribute is set on: its `domain` is about the records it can hold.
+	field: Option<&'a str>,
+	/// The model it is evaluated on, outside of a view.
+	model: Option<ImStr>,
+}
+
+/// Whether an attribute in the arch of a view holds a Python expression on the view's records.
+fn is_view_expression(attribute: &str) -> bool {
+	matches!(
+		attribute,
+		"invisible"
+			| "readonly"
+			| "required"
+			| "column_invisible"
+			| "domain" | "filter_domain"
+			| "context" | "attrs"
+	) || attribute.starts_with("decoration-")
+		|| is_python_expression_attribute(attribute)
+}
+
+/// Whether `attribute` of `element`, in the arch of a view, is the name of a field (or, sorting
+/// and grouping, a list of them).
+fn names_a_field(element: &str, attribute: &str) -> bool {
+	match attribute {
+		"for" => element == "label",
+		"filename" => element == "field",
+		"date" => element == "filter",
+		"field" => element == "progressbar",
+		"color" => matches!(element, "calendar" | "gantt"),
+		"date_start" | "date_stop" | "date_end" | "date_delay" | "all_day" | "default_group_by" | "default_order" => {
+			true
+		}
+		_ => false,
+	}
+}
+
+/// The names of the dotted path around `offset` up to the one `offset` is in, each with its start:
+/// `partner_id` and `name` for an offset in `name` of `date desc, partner_id.name`.
+fn path_at(text: &str, offset: usize) -> Vec<(usize, &str)> {
+	let is_name = |c: char| c.is_alphanumeric() || c == '_';
+	let offset = offset.min(text.len());
+	if !text.is_char_boundary(offset) {
+		return vec![];
+	}
+	let start = text[..offset]
+		.rfind(|c: char| !is_name(c) && c != '.')
+		.map_or(0, |at| at + text[at..].chars().next().map_or(1, char::len_utf8));
+	let end = text[offset..].find(|c: char| !is_name(c)).map_or(text.len(), |at| offset + at);
+	let mut names = vec![];
+	let mut at = start;
+	for name in text[start..end].split('.') {
+		names.push((at, name));
+		at += name.len() + 1;
+	}
+	if names.iter().any(|(_, name)| name.is_empty()) {
+		return vec![];
+	}
+	names
+}
+
+/// A `field[@name='..']` step of an XPath expression.
+struct XPathField<'a> {
+	start: usize,
+	name: &'a str,
+	/// Whether it is the last step: the element the expression is about.
+	last: bool,
+}
+
+/// The steps of an XPath expression that lead to its element, each with its start. A slash in a
+/// predicate separates none, and a step back (`..`) or aside takes the place of the one before it.
+fn xpath_steps(expr: &str) -> Vec<(usize, &str)> {
+	let mut steps = vec![];
+	let mut brackets = 0;
+	let mut start = 0;
+	for (at, c) in expr.char_indices() {
+		match c {
+			'[' => brackets += 1,
+			']' => brackets -= 1,
+			'/' if brackets == 0 => {
+				steps.push((start, &expr[start..at]));
+				start = at + 1;
+			}
+			_ => {}
+		}
+	}
+	steps.push((start, &expr[start..]));
+	let mut path: Vec<(usize, &str)> = vec![];
+	for (start, step) in steps {
+		let Some((axis, test)) = step.split_once("::") else {
+			match step {
+				"" | "." => {}
+				".." => _ = path.pop(),
+				_ => path.push((start, step)),
+			}
+			continue;
+		};
+		match axis {
+			// how far up is not known without the view
+			"ancestor" | "ancestor-or-self" => path.clear(),
+			"parent" | "following-sibling" | "preceding-sibling" => _ = path.pop(),
+			_ => {}
+		}
+		if axis != "parent" {
+			path.push((start + axis.len() + "::".len(), test));
+		}
+	}
+	path
+}
+
+/// The value of the first `@name='..'` of an XPath step, with its start.
+fn xpath_step_name(step: &str) -> Option<(usize, &str)> {
+	let at = step.find("@name")? + "@name".len();
+	let rest = step[at..].trim_start().strip_prefix('=')?.trim_start();
+	let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+	let start = step.len() - rest.len() + 1;
+	let end = start + step[start..].find(quote)?;
+	Some((start, &step[start..end]))
+}
+
+/// The fields an XPath expression goes through.
+fn xpath_fields(expr: &str) -> Vec<XPathField<'_>> {
+	let steps = xpath_steps(expr);
+	let last = steps.len().saturating_sub(1);
+	(steps.into_iter().enumerate())
+		.filter(|(_, (_, step))| step.starts_with("field["))
+		.filter_map(|(nth, (start, step))| {
+			let (at, name) = xpath_step_name(step)?;
+			Some(XPathField {
+				start: start + at,
+				name,
+				last: nth == last,
+			})
+		})
+		.collect()
+}
+
+/// The field named at `offset` of an XPath expression, after those the steps before it go through.
+fn xpath_name_at(expr: &str, offset: usize) -> (Vec<(usize, &str)>, Option<(usize, &str)>) {
+	let is_name = |c: char| c.is_alphanumeric() || c == '_';
+	let none = (vec![], None);
+	if !expr.is_char_boundary(offset) {
+		return none;
+	}
+	let start = expr[..offset].rfind(|c| !is_name(c)).map_or(0, |at| at + 1);
+	let end = expr[offset..].find(|c| !is_name(c)).map_or(expr.len(), |at| offset + at);
+	let quoted = expr[..start].ends_with(['"', '\'']);
+	let test = expr[..start].trim_end_matches(['"', '\'']).trim_end().trim_end_matches('=');
+	let test = test.trim_end();
+	let Some(node) = test.strip_suffix("@name").and_then(|test| test.strip_suffix('[')) else {
+		return none;
+	};
+	if !quoted || start == end || !node.ends_with("field") {
+		return none;
+	}
+	let before = (xpath_fields(expr).into_iter())
+		.filter(|field| {
+			// of the steps before the one the name is in, not another predicate of the same
+			field.start < start && xpath_steps(expr).iter().any(|(at, _)| (field.start..start).contains(at))
+		})
+		.map(|field| (field.start, field.name))
+		.collect();
+	(before, Some((start, &expr[start..end])))
 }
 
 #[inline]
@@ -2592,6 +2959,100 @@ impl AttrPair<'_> {
 		self.lhs_val = None;
 		self.rhs_val = None;
 	}
+}
+
+/// The dotted path, from the model `expression` is evaluated on, of the field named at `offset` of
+/// its text `code`.
+fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option<String> {
+	let is_name = |c: char| c.is_alphanumeric() || c == '_';
+	let ast = python_parser().parse(code, None)?;
+	let mut node = ast.root_node().descendant_for_byte_range(offset, offset)?;
+	let mut path = (expression.access.iter())
+		.map(|(_, field)| *field)
+		.collect::<Vec<_>>();
+	let start = code.get(..offset)?.rfind(|c| !is_name(c)).map_or(0, |at| at + 1);
+	let name = &code[start..offset + code[offset..].find(|c| !is_name(c)).unwrap_or(code.len() - offset)];
+	// the records an attribute of a field is about are those it can hold
+	let holds = |path: &mut Vec<_>| path.extend(expression.field);
+
+	while node.kind() != "string" && node.kind().starts_with("string") {
+		node = node.parent()?;
+	}
+	if node.kind() != "string" {
+		// record.x in the card of a kanban view, parent.x in a view of lines
+		if let Some(object) = code[..start].strip_suffix('.') {
+			let object = &object[object.rfind(|c| !is_name(c) && c != '.').map_or(0, |at| at + 1)..];
+			match object {
+				"record" if expression.attribute.starts_with("t-") => {}
+				"parent" => _ = path.pop()?,
+				_ => return None,
+			}
+		} else if expression.attribute.starts_with("t-") || expression.model.is_some() || node.kind() != "identifier" {
+			// a variable of the template, of the action or of the rule
+			return None;
+		} else if let Some(parent) = node.parent()
+			&& (parent.kind() == "keyword_argument" && parent.child_by_field_name("name") == Some(node)
+				|| parent.kind() == "call" && parent.child_by_field_name("function") == Some(node))
+		{
+			return None;
+		}
+		path.push(name);
+		return Some(path.join("."));
+	}
+
+	let parent = node.parent()?;
+	let content = node.byte_range().shrink(1);
+	let mut named = path_at(code.get(content.clone())?, offset.checked_sub(content.start)?);
+	if named.len() > 1 && named[0].1 == "parent" {
+		path.pop()?;
+		named.remove(0);
+	}
+	// {'default_x': .., 'group_by': 'x:month'}
+	if parent.kind() == "pair" || parent.kind() == "list" && parent.parent()?.kind() == "pair" {
+		if parent.child_by_field_name("key") == Some(node) {
+			let field = code[content].strip_prefix("default_")?;
+			if expression.field.is_none() && expression.model.is_none() {
+				return None;
+			}
+			holds(&mut path);
+			path.push(field);
+			return Some(path.join("."));
+		}
+		let pair = if parent.kind() == "pair" { parent } else { parent.parent()? };
+		let key = pair.child_by_field_name("key")?;
+		if !code[key.byte_range()].contains("group_by") {
+			return None;
+		}
+		holds(&mut path);
+		path.extend(named.iter().map(|(_, name)| name));
+		return Some(path.join("."));
+	}
+
+	// [('x', '=', 1), ('y_ids', 'any', [('z', '=', 2)])]
+	let leaf_field = |leaf: Node| -> Option<core::ops::Range<usize>> {
+		let mut cursor = leaf.walk();
+		let mut children = leaf.named_children(&mut cursor);
+		let (field, operator, _) = (children.next()?, children.next()?, children.next()?);
+		(matches!(leaf.kind(), "tuple" | "list") && field.kind() == "string" && operator.kind() == "string")
+			.then(|| field.byte_range().shrink(1))
+	};
+	if leaf_field(parent)? != content {
+		return None;
+	}
+	let mut around = vec![];
+	let mut outer = parent.parent();
+	while let Some(node) = outer {
+		if let Some(field) = leaf_field(node) {
+			around.push(&code[field]);
+		}
+		outer = node.parent();
+	}
+	if expression.attribute != "attrs" {
+		holds(&mut path);
+	}
+	path.extend(around.into_iter().rev());
+	path.extend(named.iter().map(|(_, name)| name));
+	(!named.is_empty()).then(|| path.join("."))
 }
 
 /// The byte ranges of the `<record>` elements of an XML file.

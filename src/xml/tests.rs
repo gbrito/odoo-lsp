@@ -813,3 +813,20 @@ fn test_diagnose_xml_dependencies() {
 	assert_eq!(flagged.start, Position::new(0, start));
 	assert_eq!(flagged.end, Position::new(0, start + "stock.picking_view".len() as u32));
 }
+
+#[test]
+fn test_xpath_fields_follow_the_steps() {
+	let fields = |expr: &str| {
+		(crate::xml::xpath_fields(expr).into_iter())
+			.map(|field| format!("{}{}", field.name, if field.last { "$" } else { "" }))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(fields("//field[@name='line_ids']/list/field[@name=\"qty\"]"), ["line_ids", "qty$"]);
+	assert_eq!(fields("//field[@name='line_ids']/form//group[2]"), ["line_ids"]);
+	// back out of the field, or next to it
+	assert_eq!(fields("//field[@name='line_ids']/.."), [""; 0]);
+	assert_eq!(fields("//field[@name='a']/following-sibling::field[@name='b']"), ["b$"]);
+	assert_eq!(fields("//field[@name='a']/ancestor::group"), [""; 0]);
+	// a field in a predicate says which group, not where
+	assert_eq!(fields("//group[field[@name='a']]/div"), [""; 0]);
+}

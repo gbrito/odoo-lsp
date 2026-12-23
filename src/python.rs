@@ -24,7 +24,7 @@ mod completions;
 mod diagnostics;
 mod inlay_hints;
 mod references;
-pub(crate) use references::{PropertyUse, qualify_xml_id};
+pub(crate) use references::{PropertyUse, names_in, qualify_xml_id};
 mod semantic_tokens;
 mod symbols;
 
