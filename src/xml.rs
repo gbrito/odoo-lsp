@@ -18,7 +18,7 @@ use crate::analyze::{Scope, Type, normalize, type_cache};
 use crate::component::{ComponentTemplate, PropType};
 use crate::index::{Index, ModuleName};
 use crate::model::{Field, FieldKind, ModelName, PropertyKind};
-use crate::python::references::Belongs;
+use crate::python::references::{Belongs, DEFAULT, Search};
 use crate::python::{PropertyUse, PyCompletions, names_in};
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
@@ -524,20 +524,19 @@ impl Backend {
 	/// Uses of the field or method `prop` of one of `family` in an XML file, and its other places
 	/// in the file: `<field name>` in
 	/// records and view archs, `<button name>` and the expressions and field names in the
-	/// attributes of a view, resolved like go-to-definition.
+	/// attributes of a view, resolved like go-to-definition. None if there was no time for it.
 	pub(crate) fn xml_property_uses_in(
 		&self,
 		file: &Path,
 		contents: &str,
 		family: &HashSet<ModelName>,
 		prop: &str,
-	) -> Vec<PropertyUse> {
-		let Some(uri) = Uri::from_file_path(file) else {
-			return vec![];
-		};
+		search: &Search,
+	) -> Option<Vec<PropertyUse>> {
+		let uri = Uri::from_file_path(file)?;
 		let current_module = self.index.find_module_of(file);
 		let rope = Rope::from_str(contents);
-		let default = format!("default_{prop}");
+		let default = format!("{DEFAULT}{prop}");
 		let mut uses = vec![];
 		let mut seen = HashSet::new();
 		let location = |start: usize| Location {
@@ -551,13 +550,16 @@ impl Backend {
 			candidates.extend(
 				(names_in(text, 0..text.len(), &default))
 					.into_iter()
-					.map(|start| start + "default_".len()),
+					.map(|start| start + DEFAULT.len()),
 			);
 			if candidates.is_empty() {
 				continue;
 			}
 			let slice = Rope::from_str(text);
 			for start in candidates {
+				if search.expired() {
+					return None;
+				}
 				let mut reader = Tokenizer::from(text);
 				let Ok(refs) = self.index.gather_refs(ByteOffset(start), &mut reader, slice.slice(..)) else {
 					continue;
@@ -577,41 +579,47 @@ impl Backend {
 				}
 			}
 		}
-		for start in names_in(contents, 0..contents.len(), prop) {
-			if !seen.contains(&start) && reads_as_name(contents, start, prop) && !in_comment(file, contents, start) {
+		let defaults = (names_in(contents, 0..contents.len(), &default).into_iter()).map(|start| start + DEFAULT.len());
+		for start in (names_in(contents, 0..contents.len(), prop).into_iter()).chain(defaults) {
+			if !seen.contains(&start) && !in_comment(file, contents, start) {
+				let is_name = contents[..start].ends_with(DEFAULT) || reads_as_name(contents, start, prop);
 				uses.push(PropertyUse {
 					location: location(start),
 					caller: None,
-					belongs: Belongs::Unknown,
+					belongs: if is_name { Belongs::Unknown } else { Belongs::Word },
 				});
 			}
 		}
-		uses
+		Some(uses)
 	}
 	/// The models the reference gathered in `refs` resolves against. Fields in the arch of a view
 	/// inheriting another one without `<field name="model">` belong to the model of the view
 	/// it inherits.
 	fn xml_model_filter(&self, refs: &XmlRefs, current_module: Option<ModuleName>) -> Option<Vec<ImStr>> {
-		if let Some(inherit_view) = refs.inherit_view {
-			let qualified = match (inherit_view.contains('.'), current_module) {
-				(true, _) => Cow::from(inherit_view),
-				(false, Some(module)) => Cow::from(format!("{}.{inherit_view}", _R(module))),
-				(false, None) => return refs.model_filter.clone(),
-			};
-			if let Some(view) = _G(qualified)
-				&& let Some(model) = self.index.records.view_model_of(view.into())
-			{
-				return Some(vec![ImStr::from(_R(model))]);
-			}
-		}
-		refs.model_filter.clone()
+		(self.inherited_view_model(refs, current_module)).or_else(|| refs.model_filter.clone())
+	}
+	fn inherited_view_model(&self, refs: &XmlRefs, current_module: Option<ModuleName>) -> Option<Vec<ImStr>> {
+		let inherit_view = refs.inherit_view?;
+		let qualified = if inherit_view.contains('.') {
+			Cow::from(inherit_view)
+		} else {
+			Cow::from(format!("{}.{inherit_view}", _R(current_module?)))
+		};
+		let model = self.index.records.view_model_of(_G(qualified)?.into())?;
+		Some(vec![ImStr::from(_R(model))])
 	}
 	/// The field or method named at the cursor `refs` were gathered for, and its model.
 	fn xml_property_at(&self, refs: &XmlRefs, current_module: Option<ModuleName>) -> Option<(String, Spur)> {
 		let (value, _) = refs.ref_at_cursor.as_ref()?;
+		let models = if refs.in_arch && refs.arch_model.is_none() {
+			// not those of the record the view is
+			self.inherited_view_model(refs, current_module)
+		} else {
+			refs.model_filter.clone()
+		};
 		match refs.ref_kind.as_ref()? {
 			RefKind::PropertyName(access) | RefKind::MethodName(access) => {
-				self.xml_property_target(value, access, self.xml_model_filter(refs, current_module).as_deref())
+				self.xml_property_target(value, access, models.as_deref())
 			}
 			RefKind::PyExpr(offset) => {
 				let expression = refs.expression.as_ref()?;
@@ -619,7 +627,9 @@ impl Backend {
 				let model = match &expression.model {
 					_ if user => ImStr::from("res.users"),
 					Some(model) => model.clone(),
-					None => self.xml_model_filter(refs, current_module)?.into_iter().next()?,
+					None if refs.in_arch => models?.into_iter().next()?,
+					// that of the action or the rule, which is named elsewhere or not at all
+					None => return None,
 				};
 				let mut model = _I(&model);
 				let mut needle = path.as_str();
@@ -1669,6 +1679,7 @@ impl Index {
 			arch_model,
 			inherit_view: _,
 			expression: _,
+			in_arch: _,
 		} = self.gather_refs(offset_at_cursor, reader, rope)?;
 		let (Some((value, value_range)), Some(record_field)) = (ref_at_cursor, ref_kind) else {
 			return Ok(None);
@@ -1960,6 +1971,7 @@ impl Index {
 						access: outer(&accesses, depth),
 						field: None,
 						model: None,
+						on_button: matches!(tag, Some(Tag::Button)),
 					});
 				}
 				// <label for=.. />, <filter date=.. />, <list default_order=.. />
@@ -2009,6 +2021,7 @@ impl Index {
 								access: outer(&accesses, depth),
 								field: attributes_of,
 								model: None,
+								on_button: false,
 							});
 						}
 						_ => {}
@@ -2152,7 +2165,7 @@ impl Index {
 							model_filter = Some(ACTION_MODELS.iter().map(|&s| s.into()).collect());
 						} else {
 							ref_at_cursor = Some((value.as_str(), value.range()));
-							ref_kind = Some(RefKind::MethodName(vec![]));
+							ref_kind = Some(RefKind::MethodName(outer(&accesses, depth)));
 						}
 					}
 					_ => {}
@@ -2335,6 +2348,7 @@ impl Index {
 						} else {
 							arch_model.map(|model| ImStr::from(model.as_str()))
 						},
+						on_button: false,
 					});
 				}
 				Ok(Token::Text { text }) if expect_code_string => {
@@ -2368,7 +2382,10 @@ impl Index {
 						let fields = xpath.map(|expr| (expr.start(), xpath_fields(expr.as_str())));
 						if position == Some("attributes") {
 							attributes_of = match &fields {
-								Some((_, fields)) => fields.last().filter(|field| field.last).map(|field| field.name),
+								Some((_, fields)) => {
+									(fields.last().filter(|field| field.last && field.name != UNKNOWN_FIELD))
+										.map(|field| field.name)
+								}
 								None if element == "field" => field_name,
 								None => None,
 							};
@@ -2376,12 +2393,13 @@ impl Index {
 						// what an xpath adds next to a field is around it, not in it
 						let inside = position.is_none_or(|position| position == "inside");
 						if let Some((start, fields)) = fields {
-							accesses.extend(fields.into_iter().filter(|field| inside || !field.last).map(|field| {
-								FieldAccess {
-									start: start + field.start,
-									field: field.name,
-									depth,
-								}
+							let around = |field: &XPathField| {
+								inside || !field.last || field.name == UNKNOWN_FIELD && position == Some("attributes")
+							};
+							accesses.extend(fields.into_iter().filter(around).map(|field| FieldAccess {
+								start: start + field.start,
+								field: field.name,
+								depth,
 							}));
 						}
 					}
@@ -2509,6 +2527,7 @@ impl Index {
 			model_filter,
 			scope,
 			expression,
+			in_arch: arch_mode,
 			inherit_view: inherit_view.filter(|_| arch_mode && arch_model.is_none()),
 			arch_model: arch_model.map(|arch_model| ImStr::from(arch_model.as_str())),
 		})
@@ -2705,6 +2724,8 @@ struct XmlRefs<'a> {
 	inherit_view: Option<&'a str>,
 	/// where the [`RefKind::PyExpr`] at the cursor stands, if it is evaluated on records
 	expression: Option<Expression<'a>>,
+	/// whether the cursor is in the arch of a view
+	in_arch: bool,
 }
 
 /// Where a Python expression evaluated on the records of a model stands: in the arch of a view,
@@ -2719,6 +2740,8 @@ struct Expression<'a> {
 	field: Option<&'a str>,
 	/// The model it is evaluated on, outside of a view.
 	model: Option<ImStr>,
+	/// Whether it is on a button, whose `context` is about the records of an action.
+	on_button: bool,
 }
 
 /// Whether an attribute in the arch of a view holds a Python expression on the view's records.
@@ -2746,6 +2769,11 @@ fn names_a_field(element: &str, attribute: &str) -> bool {
 	}
 }
 
+/// Where the part of `text` starts that it ends with and that is all `is_part`.
+fn start_of_last(text: &str, is_part: impl Fn(char) -> bool) -> usize {
+	text.trim_end_matches(is_part).len()
+}
+
 /// The names of the dotted path around `offset` up to the one `offset` is in, each with its start:
 /// `partner_id` and `name` for an offset in `name` of `date desc, partner_id.name`.
 fn path_at(text: &str, offset: usize) -> Vec<(usize, &str)> {
@@ -2754,9 +2782,7 @@ fn path_at(text: &str, offset: usize) -> Vec<(usize, &str)> {
 	if !text.is_char_boundary(offset) {
 		return vec![];
 	}
-	let start = text[..offset]
-		.rfind(|c: char| !is_name(c) && c != '.')
-		.map_or(0, |at| at + text[at..].chars().next().map_or(1, char::len_utf8));
+	let start = start_of_last(&text[..offset], |c| is_name(c) || c == '.');
 	let end = text[offset..]
 		.find(|c: char| !is_name(c))
 		.map_or(text.len(), |at| offset + at);
@@ -2831,21 +2857,34 @@ fn xpath_step_name(step: &str) -> Option<(usize, &str)> {
 	Some((start, &step[start..end]))
 }
 
+/// The field of the lines in `//list`, which does not say what it is in: no field has this name.
+const UNKNOWN_FIELD: &str = "?";
+
 /// The fields an XPath expression goes through.
 fn xpath_fields(expr: &str) -> Vec<XPathField<'_>> {
 	let steps = xpath_steps(expr);
 	let last = steps.len().saturating_sub(1);
-	(steps.into_iter().enumerate())
-		.filter(|(_, (_, step))| step.starts_with("field["))
-		.filter_map(|(nth, (start, step))| {
-			let (at, name) = xpath_step_name(step)?;
-			Some(XPathField {
-				start: start + at,
-				name,
-				last: nth == last,
-			})
-		})
-		.collect()
+	let mut fields = vec![];
+	for (nth, (start, step)) in steps.into_iter().enumerate() {
+		let element = &step[..step.find('[').unwrap_or(step.len())];
+		let (start, name) = match element {
+			"field" => match xpath_step_name(step) {
+				Some((at, name)) => (start + at, name),
+				None => continue,
+			},
+			// that of the view itself is at its top
+			"list" | "tree" | "kanban" if fields.is_empty() && (nth > 0 || expr.trim_start().starts_with("//")) => {
+				(start, UNKNOWN_FIELD)
+			}
+			_ => continue,
+		};
+		fields.push(XPathField {
+			start,
+			name,
+			last: nth == last,
+		});
+	}
+	fields
 }
 
 /// The field named at `offset` of an XPath expression, after those the steps before it go through.
@@ -2855,7 +2894,7 @@ fn xpath_name_at(expr: &str, offset: usize) -> (Vec<(usize, &str)>, Option<(usiz
 	if !expr.is_char_boundary(offset) {
 		return none;
 	}
-	let start = expr[..offset].rfind(|c| !is_name(c)).map_or(0, |at| at + 1);
+	let start = start_of_last(&expr[..offset], is_name);
 	let end = expr[offset..]
 		.find(|c| !is_name(c))
 		.map_or(expr.len(), |at| offset + at);
@@ -3006,7 +3045,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 	let ast = python_parser().parse(code, None)?;
 	let mut node = ast.root_node().descendant_for_byte_range(offset, offset)?;
 	let mut path = (expression.access.iter()).map(|(_, field)| *field).collect::<Vec<_>>();
-	let start = code.get(..offset)?.rfind(|c| !is_name(c)).map_or(0, |at| at + 1);
+	let start = start_of_last(code.get(..offset)?, is_name);
 	let name = &code[start..offset + code[offset..].find(|c| !is_name(c)).unwrap_or(code.len() - offset)];
 	// the records an attribute of a field is about are those it can hold
 	let holds = |path: &mut Vec<_>| path.extend(expression.field);
@@ -3017,7 +3056,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 	if node.kind() != "string" {
 		// record.x in the card of a kanban view, parent.x in a view of lines
 		if let Some(object) = code[..start].strip_suffix('.') {
-			let object = &object[object.rfind(|c| !is_name(c) && c != '.').map_or(0, |at| at + 1)..];
+			let object = &object[start_of_last(object, |c| is_name(c) || c == '.')..];
 			match object {
 				"record" if expression.attribute.starts_with("t-") => {}
 				"parent" => _ = path.pop()?,
@@ -3061,7 +3100,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 			parent.parent()?
 		};
 		let key = pair.child_by_field_name("key")?;
-		if !code[key.byte_range()].contains("group_by") {
+		if expression.on_button || !code[key.byte_range()].contains("group_by") {
 			return None;
 		}
 		holds(&mut path);
@@ -3088,7 +3127,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 		}
 		outer = node.parent();
 	}
-	if expression.attribute != "attrs" {
+	if !matches!(expression.attribute, "attrs" | "filter_domain") {
 		holds(&mut path);
 	}
 	path.extend(around.into_iter().rev());

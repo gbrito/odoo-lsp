@@ -1,0 +1,43 @@
+<odoo>
+    <record id="view_parcel_carrier" model="ir.ui.view">
+        <field name="model">x.parcel</field>
+        <field name="arch" type="xml">
+            <form>
+                <p>Ask the carrier first</p>
+                <button name="7" type="action" context="{'default_carrier': 1, 'group_by': 'carrier'}"/> <!-- carrier:possible -->
+                <field name="parent_id" filter_domain="[('carrier', '=', self)]"/> <!-- carrier:use -->
+                <field name="line_ids" context="{'default_name': 'l’carrier'}"> <!-- carrier:possible -->
+                    <list>
+                        <field name="carrier"/> <!-- carrier:elsewhere -->
+                        <button name="cancel" type="object"/>
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="view_parcel_carrier_lines" model="ir.ui.view">
+        <field name="inherit_id" ref="view_parcel_carrier"/>
+        <field name="arch" type="xml">
+            <xpath expr="//list/field[@name='carrier']" position="after"> <!-- carrier:possible -->
+                <field name="carrier"/> <!-- carrier:possible -->
+            </xpath>
+            <xpath expr="//field[@name='line_ids']/list/field[@name='carrier']" position="after"> <!-- carrier:elsewhere -->
+                <field name="carrier"/> <!-- carrier:elsewhere -->
+            </xpath>
+        </field>
+    </record>
+    <record id="view_of_a_view_that_is_not_there" model="ir.ui.view">
+        <field name="inherit_id" ref="gone.view_parcel"/>
+        <field name="arch" type="xml">
+            <field name="carrier" position="replace"/> <!-- carrier:possible -->
+        </field>
+    </record>
+    <record id="filter_parcel" model="ir.filters">
+        <field name="model_id">x.parcel</field>
+        <field name="domain">[('carrier', '=', 'x')]</field> <!-- carrier:possible -->
+    </record>
+    <record id="label_carrier" model="x.label">
+        <field name="field_id" ref="parcel.field_x_parcel__carrier"/> <!-- carrier:use -->
+        <field name="other_id" ref="parcel.field_x_parcel_line__carrier"/>
+    </record>
+</odoo>

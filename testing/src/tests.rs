@@ -498,8 +498,53 @@ fn position_of(path: &Path, needle: &str) -> Position {
 	}
 }
 
-/// Every place of `fixtures/uses/client` that names the field says at the end of its line what it
-/// is: a `use`, a `possible` one, or one `elsewhere`. Those that say nothing are not to be listed.
+/// The lines of `fixtures/uses/client` that say at their end to be a `use` of the field, a
+/// `possible` one, or one `elsewhere`, after `prefix`. Those that say nothing are not to be listed.
+fn marked(root: &Path, prefix: &str) -> HashMap<&'static str, Vec<String>> {
+	let mut marked = HashMap::from([("use", vec![]), ("possible", vec![]), ("elsewhere", vec![])]);
+	let mut folders = vec![root.join("client")];
+	while let Some(folder) = folders.pop() {
+		for entry in std::fs::read_dir(folder).unwrap() {
+			let path = entry.unwrap().path();
+			if path.is_dir() {
+				folders.push(path);
+				continue;
+			}
+			let name = path.strip_prefix(root).unwrap().display().to_string();
+			for (line, text) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+				let Some((_, marks)) = (text.rsplit_once(" # "))
+					.or_else(|| text.rsplit_once("<!-- "))
+					.or_else(|| text.rsplit_once(" // "))
+				else {
+					continue;
+				};
+				for mark in marks.trim_end_matches("-->").split_whitespace() {
+					if let Some(lines) = mark.strip_prefix(prefix).and_then(|mark| marked.get_mut(mark)) {
+						lines.push(format!("{name}:{}", line + 1));
+					}
+				}
+			}
+		}
+	}
+	marked
+}
+
+fn assert_as_marked(root: &Path, answer: &serde_json::Value, mut expected: HashMap<&str, Vec<String>>) {
+	expected.values_mut().for_each(|lines| lines.sort());
+	for key in ["use", "possible"] {
+		let mut lines = lines_of(root, answer, if key == "use" { "uses" } else { key });
+		lines.dedup();
+		assert_eq!(lines, expected[key], "{key}");
+	}
+	let elsewhere: HashMap<String, usize> = serde_json::from_value(answer["elsewhere"].clone()).unwrap();
+	assert_eq!(
+		elsewhere.values().sum::<usize>(),
+		expected["elsewhere"].len(),
+		"{elsewhere:?}"
+	);
+	assert_eq!(answer["unread"], 0);
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 #[timeout(Duration::from_secs(20))]
@@ -509,37 +554,8 @@ async fn uses_tell_every_place_apart() {
 	let parcel = root.join("client/app/models/parcel.py");
 	let uri = open(&mut server, &parcel);
 
-	let mut expected = HashMap::from([
-		("use", vec!["client/app/data/x.parcel.csv:1".to_string()]),
-		("possible", vec![]),
-		("elsewhere", vec![]),
-	]);
-	let mut folders = vec![root.join("client")];
-	while let Some(folder) = folders.pop() {
-		for entry in std::fs::read_dir(folder).unwrap() {
-			let path = entry.unwrap().path();
-			if path.is_dir() {
-				folders.push(path);
-				continue;
-			}
-			let name = path.strip_prefix(&root).unwrap().display().to_string();
-			for (line, text) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
-				let Some((_, marks)) = (text.rsplit_once(" # "))
-					.or_else(|| text.rsplit_once("<!-- "))
-					.or_else(|| text.rsplit_once(" // "))
-				else {
-					continue;
-				};
-				for mark in marks.trim_end_matches("-->").split_whitespace() {
-					if let Some(lines) = expected.get_mut(mark) {
-						lines.push(format!("{name}:{}", line + 1));
-					}
-				}
-			}
-		}
-	}
-	expected.values_mut().for_each(|lines| lines.sort());
-
+	let mut expected = marked(&root, "");
+	(expected.get_mut("use").unwrap()).push("client/app/data/x.parcel.csv:1".to_string());
 	let gross_kg = position_of(&parcel, "gross_kg");
 	let answer = uses(&mut server, &root, &uri, gross_kg).await;
 	assert_eq!(answer["kind"], "property");
@@ -548,17 +564,9 @@ async fn uses_tell_every_place_apart() {
 		lines_of(&root, &answer, "definitions"),
 		["client/app/models/parcel.py:7"]
 	);
-	assert_eq!(lines_of(&root, &answer, "uses"), expected["use"]);
-	assert_eq!(lines_of(&root, &answer, "possible"), expected["possible"]);
-	let elsewhere: HashMap<String, usize> = serde_json::from_value(answer["elsewhere"].clone()).unwrap();
-	assert_eq!(
-		elsewhere.values().sum::<usize>(),
-		expected["elsewhere"].len(),
-		"{elsewhere:?}"
-	);
+	assert_as_marked(&root, &answer, expected);
 	// a module that does not depend on this one has a field of that name too
 	assert_eq!(answer["unrelated"], 2);
-	assert_eq!(answer["unread"], 0);
 
 	// the same answer from a view, where the field is in an expression
 	let views = root.join("client/app/views/parcel_views.xml");
@@ -579,23 +587,120 @@ async fn uses_tell_every_place_apart() {
 	let answer = uses(&mut server, &root, &uri, write).await;
 	assert_eq!(lines_of(&root, &answer, "uses"), ["client/app/models/parcel.py:19"]);
 	assert_eq!(answer["elsewhere"], serde_json::json!({"x.pallet": 1}));
+	assert_eq!(answer["words"], 0);
 	assert_eq!(answer["uses"].as_array().unwrap().len(), 3, "{}", answer["uses"]);
 
-	// a model is used by its name, not where that begins the name of another
+	// a model is used by its name, not where that begins the name of another, also where the
+	// module does not depend on its own
 	let answer = uses(&mut server, &root, &uri, position_of(&parcel, "x.parcel")).await;
 	assert_eq!(answer["kind"], "model");
 	assert_eq!(
 		lines_of(&root, &answer, "uses"),
 		[
 			"client/app/controllers/api.py:10",
+			"client/app/lib/api.py:2",
+			"client/app/models/carrier.py:21",
+			"client/app/models/carrier.py:23",
+			"client/app/models/carrier.py:5",
 			"client/app/models/parcel.py:5",
 			"client/app/tests/common.py:14",
 			"client/app/tests/common.py:8",
+			"client/app/views/carrier_views.xml:3",
+			"client/app/views/carrier_views.xml:36",
 			"client/app/views/parcel_views.xml:29",
 			"client/app/views/parcel_views.xml:3",
+			"client/far/soft.py:2",
+			"client/far/soft.py:3",
 			"client/later/__init__.py:5",
+			"client/linked/__init__.py:5",
 		]
 	);
+	// its table
+	assert_eq!(
+		lines_of(&root, &answer, "possible"),
+		[
+			"client/app/migrations/17.0.1.0/post.py:2",
+			"client/app/models/carrier.py:11",
+			"client/app/models/carrier.py:12",
+			"client/app/models/parcel.py:23",
+			"client/far/soft.py:7",
+		]
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// A name of one word is also one of texts, and a field that a model has through `_inherits` is
+/// hidden by one of its own.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn uses_of_a_name_that_is_a_word() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/uses");
+	let mut server = start_server(&root).await;
+	let parcel = root.join("core/parcel/models.py");
+	let uri = open(&mut server, &parcel);
+
+	let mut expected = marked(&root, "carrier:");
+	(expected.get_mut("possible").unwrap()).extend([
+		"client/app/data/dashboard.json:1".to_string(),
+		"client/app/data/ir.exports.line.csv:2".to_string(),
+	]);
+	// the column of the model that has its own
+	(expected.get_mut("elsewhere").unwrap()).push("client/app/data/x.insured.csv:1".to_string());
+	let answer = uses(&mut server, &root, &uri, position_of(&parcel, "carrier")).await;
+	assert_as_marked(&root, &answer, expected);
+	// "the carrier of a parcel", <p>Ask the carrier first</p> and the row of an export
+	assert_eq!(answer["words"], 3);
+
+	// a button in the lines of a parcel calls a method of the lines
+	let mut cancel = position_of(&parcel, "def cancel");
+	cancel.character += 5;
+	let answer = uses(&mut server, &root, &uri, cancel).await;
+	assert_eq!(answer["model"], "x.parcel.line");
+	assert_eq!(
+		lines_of(&root, &answer, "uses"),
+		[
+			"client/app/models/carrier.py:16",
+			"client/app/views/carrier_views.xml:12"
+		]
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// What a file under review holds must not take the server down.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn uses_survive_an_endless_chain() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/uses");
+	let mut server = start_server(&root).await;
+	let parcel = root.join("client/app/models/parcel.py");
+	let uri = open(&mut server, &parcel);
+
+	let mut text =
+		"class TestChain(TransactionCase):\n    def setUp(self):\n        self.a0 = self.env['x.parcel']\n".to_string();
+	for n in 1..5000 {
+		text += &format!("        self.a{n} = self.a{}\n", n - 1);
+	}
+	text += "        self.a20.gross_kg\n        self.a4999.gross_kg\n";
+	_ = server.did_open(DidOpenTextDocumentParams {
+		text_document: TextDocumentItem {
+			uri: Url::from_file_path(root.join("client/app/tests/test_parcel.py")).unwrap(),
+			language_id: "python".to_string(),
+			version: 1,
+			text,
+		},
+	});
+	let answer = uses(&mut server, &root, &uri, position_of(&parcel, "gross_kg")).await;
+	assert_eq!(answer["unread"], 0);
+	let chain = "client/app/tests/test_parcel.py:5003".to_string();
+	assert!(lines_of(&root, &answer, "uses").contains(&chain));
+	let chain = "client/app/tests/test_parcel.py:5004".to_string();
+	assert!(lines_of(&root, &answer, "possible").contains(&chain));
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());

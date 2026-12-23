@@ -22,6 +22,9 @@ use crate::uses::{in_comment, reads_as_name};
 
 use super::{PyCompletions, ThisModel, top_level_stmt};
 
+/// What the default of a field is named by in a context.
+pub(crate) const DEFAULT: &str = "default_";
+
 impl Backend {
 	/// The definitions and uses of the field or method `prop` of `model`.
 	///
@@ -81,30 +84,37 @@ impl Backend {
 	pub(crate) fn property_uses(&self, model: ModelName, prop: &str, search: &Search) -> (Vec<PropertyUse>, usize) {
 		let owners = self.property_owners(model, prop);
 		let family = (owners.iter())
-			.flat_map(|&owner| self.model_family(owner))
+			.flat_map(|&owner| self.model_family(owner, prop))
 			.collect::<HashSet<_>>();
 		let files = self.files_seeing(&owners, search);
 		search.scan(&files, |file| {
 			let Some(contents) = self.source_text(file) else {
-				return vec![];
+				return Some(vec![]);
 			};
 			if !contents.contains(prop) {
-				return vec![];
+				return Some(vec![]);
 			}
 			let mut uses = match file.extension().and_then(|ext| ext.to_str()) {
-				Some("py") => self.property_uses_in(file, &contents, &family, prop),
-				Some("xml") => self.xml_property_uses_in(file, &contents, &family, prop),
+				Some("py") => self.property_uses_in(file, &contents, &family, prop, search)?,
+				Some("xml") => self.xml_property_uses_in(file, &contents, &family, prop, search)?,
 				Some("csv") => self.csv_property_uses_in(file, &contents, &family, prop),
 				_ => names_outside_comments(file, &contents, prop),
 			};
+			uses.extend(places_at(
+				file,
+				&contents,
+				field_records_in(&contents, &family, prop),
+				prop,
+				Belongs::Symbol,
+			));
 			if !search.covers(file) {
 				uses.retain(|use_| use_.belongs == Belongs::Symbol);
 			}
-			uses
+			Some(uses)
 		})
 	}
 
-	/// The columns of a data file named after its model.
+	/// The columns of a data file named after its model, and what its rows hold.
 	fn csv_property_uses_in(
 		&self,
 		file: &Path,
@@ -112,11 +122,12 @@ impl Backend {
 		family: &HashSet<ModelName>,
 		prop: &str,
 	) -> Vec<PropertyUse> {
-		let header = contents.lines().next().unwrap_or_default();
 		let model = (file.file_stem().and_then(|stem| _G(stem.to_str()?))).map(ModelName::from);
-		let mut uses = names_outside_comments(file, header, prop);
+		let mut uses = names_outside_comments(file, contents, prop);
 		for use_ in &mut uses {
-			use_.belongs = self.belongs(model, family, prop);
+			if use_.location.range.start.line == 0 {
+				use_.belongs = self.belongs(model, family, prop);
+			}
 		}
 		uses
 	}
@@ -133,17 +144,35 @@ impl Backend {
 
 	/// Whether a class of `model` itself defines `prop`, rather than one it inherits from.
 	fn declares_property(&self, model: ModelName, prop: &str) -> bool {
-		let classes = match self.index.models.get(&model) {
+		let files = match self.index.models.get(&model) {
 			Some(entry) => (entry.base.iter().chain(&entry.descendants))
-				.map(|class| class.0.clone())
-				.collect::<Vec<_>>(),
+				.map(|class| class.0.path)
+				.collect::<HashSet<_>>(),
 			None => return false,
 		};
-		let definitions = self.property_definitions(model, prop).unwrap_or_default();
-		(classes.into_iter()).map(Location::from).any(|class| {
-			(definitions.iter()).any(|it| {
-				it.uri == class.uri && class.range.start <= it.range.start && it.range.start <= class.range.end
+		(files.into_iter()).any(|file| {
+			self.any_class_of(model, &file.to_path(), prop, |class, contents| {
+				let Some(body) = class.child_by_field_name("body") else {
+					return false;
+				};
+				(names_in(contents, body.byte_range(), prop).into_iter())
+					.any(|start| defined_in_class(class, start, prop).is_some())
 			})
+		})
+	}
+
+	/// Whether `f` holds for a class of `model` in `file`, which has to contain `needle`.
+	fn any_class_of(&self, model: ModelName, file: &Path, needle: &str, f: impl Fn(Node<'_>, &str) -> bool) -> bool {
+		let Some(contents) = self.source_text(file).filter(|contents| contents.contains(needle)) else {
+			return false;
+		};
+		let Ok(ast) = crate::index::parse_python(&contents) else {
+			return false;
+		};
+		PreTravel::new(ast.root_node()).any(|node| {
+			node.kind() == "class_definition"
+				&& class_models(node, &contents).contains(&_R(model))
+				&& f(node, &contents)
 		})
 	}
 
@@ -156,17 +185,25 @@ impl Backend {
 	}
 
 	/// The files that can refer to what one of `owners` has, those of [`Search::first`] first.
+	/// A file there that names an owner is one, whatever its module depends on:
+	/// `if "x.parcel" in self.env`.
 	pub(crate) fn files_seeing(&self, owners: &[ModelName], search: &Search) -> Vec<PathBuf> {
 		let modules = (owners.iter())
 			.map(|&owner| self.module_of_model(owner))
 			.collect::<HashSet<_>>();
-		let mut files = (search.files().into_iter())
+		let names_an_owner = |file: &Path| {
+			(self.source_text(file)).is_some_and(|contents| {
+				(owners.iter()).any(|&owner| places_of_model(&contents, _R(owner)).any(|(_, quoted)| quoted))
+			})
+		};
+		let mut files = (search.files.par_iter())
 			.filter(|file| {
 				let Some(module) = self.index.find_module_of(file) else {
 					return true;
 				};
-				(modules.iter()).any(|owner| owner.is_none_or(|owner| self.sees(module, owner)))
+				(modules.iter()).any(|owner| owner.is_none_or(|owner| self.sees(module, owner))) || names_an_owner(file)
 			})
+			.cloned()
 			.collect::<Vec<_>>();
 		let mut seen = files.iter().cloned().collect::<HashSet<_>>();
 		for module in modules {
@@ -186,19 +223,19 @@ impl Backend {
 	}
 
 	/// Uses of `prop` on one of `family` in a Python file, and its other places in the file.
+	/// None if there was no time for it.
 	fn property_uses_in(
 		&self,
 		file: &Path,
 		contents: &str,
 		family: &HashSet<ModelName>,
 		prop: &str,
-	) -> Vec<PropertyUse> {
+		search: &Search,
+	) -> Option<Vec<PropertyUse>> {
 		let Ok(ast) = crate::index::parse_python(contents) else {
-			return vec![];
+			return Some(names_outside_comments(file, contents, prop));
 		};
-		let Some(uri) = Uri::from_file_path(file) else {
-			return vec![];
-		};
+		let uri = Uri::from_file_path(file)?;
 		let root = ast.root_node();
 		let rope = Rope::from_str(contents);
 		let location = |range: core::ops::Range<usize>| Location {
@@ -226,6 +263,9 @@ impl Backend {
 			let Some(top) = top_level_stmt(root, object.end_byte()) else {
 				continue;
 			};
+			if search.expired() {
+				return None;
+			}
 			let model =
 				(self.index).model_of_range(top, object.byte_range().map_unit(ByteOffset), contents, current_path);
 			seen.insert(attribute.start_byte());
@@ -288,6 +328,9 @@ impl Backend {
 					if seen.contains(&start) {
 						continue;
 					}
+					if search.expired() {
+						return None;
+					}
 					let Some((needle, model)) =
 						self.property_at(current_path, root, match_, capture, start, this_model.inner, contents)
 					else {
@@ -306,12 +349,24 @@ impl Backend {
 			}
 		}
 
+		// {"default_prop": ..}, with_context(default_prop=..)
+		let default = format!("{DEFAULT}{prop}");
+		for start in names_in(contents, 0..contents.len(), &default) {
+			if matches!(name_in_python(root, contents, start, &default), PythonName::Unknown) {
+				uses.push(PropertyUse {
+					location: location(start + DEFAULT.len()..start + default.len()),
+					caller: None,
+					belongs: Belongs::Unknown,
+				});
+			}
+		}
 		for start in names_in(contents, 0..contents.len(), prop) {
 			if seen.contains(&start) {
 				continue;
 			}
 			let belongs = match name_in_python(root, contents, start, prop) {
 				PythonName::Nothing => continue,
+				PythonName::Word => Belongs::Word,
 				PythonName::Unknown => Belongs::Unknown,
 				PythonName::DefinedOn(models) => (models.iter())
 					.map(|model| self.belongs(_G(model).map(Into::into), family, prop))
@@ -324,7 +379,7 @@ impl Backend {
 				belongs,
 			});
 		}
-		uses
+		Some(uses)
 	}
 
 	/// The field or method whose name is at `offset` where it is defined, in `root`, a top-level
@@ -388,8 +443,8 @@ impl Backend {
 	}
 
 	/// `model`, the models it inherits from and the models inheriting from it, directly or not: a
-	/// field or method of one can be reached through any of them.
-	fn model_family(&self, model: ModelName) -> HashSet<ModelName> {
+	/// field or method `prop` of one can be reached through any of them.
+	fn model_family(&self, model: ModelName, prop: &str) -> HashSet<ModelName> {
 		let parents = (self.index.models.iter())
 			.map(|entry| (*entry.key(), entry.ancestors.clone()))
 			.collect::<HashMap<_, _>>();
@@ -400,12 +455,14 @@ impl Backend {
 			}
 		}
 		let mut family = HashSet::from([model]);
-		for relatives in [&parents, &children] {
+		for (relatives, up) in [(&parents, true), (&children, false)] {
 			let mut seen = HashSet::from([model]);
 			let mut queue = vec![model];
 			while let Some(current) = queue.pop() {
 				for &relative in relatives.get(&current).into_iter().flatten() {
-					if seen.insert(relative) {
+					let (child, parent) = if up { (current, relative) } else { (relative, current) };
+					if !seen.contains(&relative) && !self.hides(child, parent, prop) {
+						seen.insert(relative);
 						queue.push(relative);
 					}
 				}
@@ -413,6 +470,17 @@ impl Backend {
 			family.extend(seen);
 		}
 		family
+	}
+
+	/// Whether `child` has a `prop` of its own instead of that of `parent`, which it only holds a
+	/// record of: `_inherits = {"parent": "parent_id"}`.
+	fn hides(&self, child: ModelName, parent: ModelName, prop: &str) -> bool {
+		let base = (self.index.models.get(&child)).and_then(|entry| Some(entry.base.as_ref()?.0.path));
+		base.is_some_and(|base| {
+			self.any_class_of(child, &base.to_path(), "_inherits", |class, contents| {
+				(class_strings(class, contents, "_inherits")).is_some_and(|parents| parents.contains(&_R(parent)))
+			})
+		}) && self.declares_property(child, prop)
 	}
 
 	/// The definition and uses of the XML id `xml_id` (unqualified ids are taken as ids of
@@ -513,7 +581,13 @@ impl Backend {
 		if let Some(document) = file.to_str().and_then(|key| self.documents.get(key)) {
 			return Some(String::from(&document.rope));
 		}
-		test_utils::fs::read_to_string(file).ok()
+		match test_utils::fs::read_to_string(file) {
+			// one odd byte is no reason to leave a file out
+			Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+				Some(String::from_utf8_lossy(&std::fs::read(file).ok()?).into_owned())
+			}
+			contents => contents.ok(),
+		}
 	}
 
 	fn references_limit(&self, path: &Path) -> usize {
@@ -526,10 +600,6 @@ impl Backend {
 /// Recursively collects the files with one of `extensions` below `dir`, leaving out what the
 /// index leaves out too (vendored code, migrations) and hidden directories.
 fn collect_sources(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
-	collect_sources_except(dir, extensions, &["node_modules", "migrations", "upgrades", "lib"], out);
-}
-
-fn collect_sources_except(dir: &Path, extensions: &[&str], left_out: &[&str], out: &mut Vec<PathBuf>) {
 	let Ok(entries) = std::fs::read_dir(dir) else {
 		return;
 	};
@@ -539,13 +609,44 @@ fn collect_sources_except(dir: &Path, extensions: &[&str], left_out: &[&str], ou
 		let name = entry.file_name();
 		let name = name.to_string_lossy();
 		if kind.is_dir() {
-			if !(name.starts_with('.') || left_out.contains(&&*name)) {
-				collect_sources_except(&path, extensions, left_out, out);
+			if !(name.starts_with('.') || matches!(&*name, "node_modules" | "migrations" | "upgrades" | "lib")) {
+				collect_sources(&path, extensions, out);
 			}
-		} else if (path.extension().and_then(|ext| ext.to_str())).is_some_and(|ext| extensions.contains(&ext)) {
+		} else if has_extension(&path, extensions) {
 			out.push(path);
 		}
 	}
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+	(path.extension().and_then(|ext| ext.to_str())).is_some_and(|ext| extensions.contains(&ext))
+}
+
+/// Every file below `dir` that can hold the name of a field, migration scripts and what a link
+/// leads to included; not vendored JavaScript, nor translations. `within` are the folders around
+/// `dir`, for a link back to one of them.
+fn collect_all_sources(dir: &Path, within: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+	let (Ok(real), Ok(entries)) = (dir.canonicalize(), std::fs::read_dir(dir)) else {
+		return;
+	};
+	if within.contains(&real) {
+		return;
+	}
+	within.push(real);
+	for entry in entries.flatten() {
+		let path = entry.path();
+		let name = entry.file_name();
+		let name = name.to_string_lossy();
+		if path.is_dir() {
+			let vendored = name == "lib" && dir.file_name().is_some_and(|dir| dir == "static");
+			if !(vendored || name.starts_with('.') || matches!(&*name, "node_modules" | "i18n" | "__pycache__")) {
+				collect_all_sources(&path, within, out);
+			}
+		} else if has_extension(&path, &["py", "xml", "js", "csv", "json", "sql"]) && !name.ends_with(".min.js") {
+			out.push(path);
+		}
+	}
+	within.pop();
 }
 
 /// Whether `place` is the name in `definition`, which starts at `def` for a method.
@@ -568,8 +669,13 @@ pub(crate) fn sort_locations(locations: &mut [Location]) {
 /// populate a model, which holds the model while it waits on rayon; a rayon worker waiting there
 /// can be handed another file, and block forever on the model its own thread holds.
 ///
-/// Stops at `until`, and says how many files were not read by then.
-fn scan<T: Send>(files: &[PathBuf], until: Option<Instant>, f: impl Fn(&Path) -> Vec<T> + Sync) -> (Vec<T>, usize) {
+/// Stops at `until`, and says how many files were not read by then: `f` gives None for one it had
+/// no time to finish.
+fn scan<T: Send>(
+	files: &[PathBuf],
+	until: Option<Instant>,
+	f: impl Fn(&Path) -> Option<Vec<T>> + Sync,
+) -> (Vec<T>, usize) {
 	let next = std::sync::atomic::AtomicUsize::new(0);
 	let threads = std::thread::available_parallelism()
 		.map_or(4, |n| n.get())
@@ -580,8 +686,10 @@ fn scan<T: Send>(files: &[PathBuf], until: Option<Instant>, f: impl Fn(&Path) ->
 	// One file failing must not cost what was found in the others.
 	let try_file = |file: &Path| {
 		let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(file))).ok()?;
-		read.fetch_add(1, Relaxed);
-		Some(found)
+		if found.is_some() {
+			read.fetch_add(1, Relaxed);
+		}
+		Some(found.unwrap_or_default())
 	};
 	let mut found: Vec<T> = std::thread::scope(|scope| {
 		let workers = (0..threads)
@@ -616,32 +724,40 @@ fn scan<T: Send>(files: &[PathBuf], until: Option<Instant>, f: impl Fn(&Path) ->
 #[derive(Default)]
 pub(crate) struct Search {
 	/// Folders read first, listing every place that holds the name.
-	pub first: Vec<PathBuf>,
-	pub until: Option<Instant>,
+	first: Vec<PathBuf>,
+	/// The files in them.
+	pub files: Vec<PathBuf>,
+	until: Option<Instant>,
 }
 
 impl Search {
+	pub(crate) fn new(first: Vec<PathBuf>, until: Instant) -> Self {
+		let mut files = vec![];
+		for folder in &first {
+			collect_all_sources(folder, &mut vec![], &mut files);
+		}
+		files.sort();
+		files.dedup();
+		Self {
+			first,
+			files,
+			until: Some(until),
+		}
+	}
+
 	pub(crate) fn covers(&self, file: &Path) -> bool {
 		self.first.iter().any(|folder| file.starts_with(folder))
 	}
 
-	/// The files of [`first`](Self::first), migration scripts included.
-	pub(crate) fn files(&self) -> Vec<PathBuf> {
-		let mut files = vec![];
-		for folder in &self.first {
-			collect_sources_except(
-				folder,
-				&["py", "xml", "js", "csv"],
-				&["node_modules", "lib", "i18n"],
-				&mut files,
-			);
-		}
-		files.sort();
-		files.dedup();
-		files
+	pub(crate) fn expired(&self) -> bool {
+		self.until.is_some_and(|until| Instant::now() >= until)
 	}
 
-	pub(crate) fn scan<T: Send>(&self, files: &[PathBuf], f: impl Fn(&Path) -> Vec<T> + Sync) -> (Vec<T>, usize) {
+	pub(crate) fn scan<T: Send>(
+		&self,
+		files: &[PathBuf],
+		f: impl Fn(&Path) -> Option<Vec<T>> + Sync,
+	) -> (Vec<T>, usize) {
 		scan(files, self.until, f)
 	}
 }
@@ -649,8 +765,10 @@ impl Search {
 /// What a place that holds the name of a field or method is, if not an attribute whose value has
 /// a known model.
 enum PythonName<'a> {
-	/// A local variable, a comment, a word in a text.
+	/// A local variable, a comment.
 	Nothing,
+	/// A word in a text.
+	Word,
 	Unknown,
 	/// Its definition in a class of these models.
 	DefinedOn(Vec<&'a str>),
@@ -711,32 +829,125 @@ fn name_in_python<'a>(root: Node<'_>, contents: &'a str, start: usize, name: &st
 			}
 			let docstring = (string.and_then(|string| string.parent()))
 				.is_some_and(|outer| matches!(outer.kind(), "expression_statement" | "module" | "block"));
-			if docstring || !reads_as_name(contents, start, name) {
+			if docstring {
 				PythonName::Nothing
-			} else {
+			} else if reads_as_name(contents, start, name)
+				|| string.is_some_and(|string| is_code(&contents[string.byte_range()]))
+			{
 				PythonName::Unknown
+			} else {
+				PythonName::Word
 			}
 		}
 	}
 }
 
+/// Whether `string`, a Python string, is SQL or a list of fields: `"sequence, name desc"`.
+pub(crate) fn is_code(string: &str) -> bool {
+	const SQL: &[&str] = &[
+		"ALTER", "CHECK", "DELETE", "EXCLUDE", "FROM", "GROUP", "HAVING", "INDEX", "INSERT", "JOIN", "ORDER", "SELECT",
+		"SET", "UNIQUE", "UPDATE", "VALUES", "WHERE",
+	];
+	const LOWER_SQL: &[(&str, &str)] = &[
+		("unique", "("),
+		("check", "("),
+		("select ", "from "),
+		("update ", "set "),
+		("delete ", "from "),
+		("insert ", "into "),
+		("where ", "="),
+		("order ", "by "),
+		("group ", "by "),
+		("join ", " on "),
+	];
+	let text = string
+		.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+		.trim_matches(['"', '\'']);
+	let sql = (text.split(|c: char| !c.is_alphanumeric() && c != '_')).any(|word| SQL.contains(&word))
+		|| (LOWER_SQL.iter()).any(|(first, then)| text.split_once(first).is_some_and(|(_, rest)| rest.contains(then)));
+	sql || text.split(',').all(|part| {
+		let mut words = part.split_whitespace();
+		(words.next()).is_none_or(|name| {
+			name.chars()
+				.all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ':'))
+		}) && words.all(|word| matches!(&*word.to_ascii_lowercase(), "asc" | "desc" | "nulls" | "first" | "last"))
+	})
+}
+
 /// The places holding `name` in a file whose names are not resolved.
 fn names_outside_comments(file: &Path, contents: &str, name: &str) -> Vec<PropertyUse> {
+	let csv = has_extension(file, &["csv"]);
+	let default = format!("{DEFAULT}{name}");
+	let defaults = (names_in(contents, 0..contents.len(), &default).into_iter()).map(|start| start + DEFAULT.len());
+	let (names, words) = (names_in(contents, 0..contents.len(), name).into_iter())
+		.chain(defaults)
+		.filter(|&start| !in_comment(file, contents, start))
+		.partition(|&start| {
+			let around = |c: Option<char>| c.is_none_or(|c| matches!(c, ',' | ';' | '/' | '"' | '\r' | '\n'));
+			!csv || reads_as_name(contents, start, name)
+				|| around(contents[..start].chars().next_back())
+					&& around(contents[start + name.len()..].chars().next())
+		});
+	let mut places = places_at(file, contents, names, name, Belongs::Unknown);
+	places.extend(places_at(file, contents, words, name, Belongs::Word));
+	places
+}
+
+/// The uses of `name` at `starts`, which all belong to the same.
+fn places_at(file: &Path, contents: &str, starts: Vec<usize>, name: &str, belongs: Belongs) -> Vec<PropertyUse> {
+	if starts.is_empty() {
+		return vec![];
+	}
 	let Some(uri) = Uri::from_file_path(file) else {
 		return vec![];
 	};
 	let rope = Rope::from_str(contents);
-	(names_in(contents, 0..contents.len(), name).into_iter())
-		.filter(|&start| reads_as_name(contents, start, name) && !in_comment(file, contents, start))
+	(starts.into_iter())
 		.map(|start| PropertyUse {
 			location: Location {
 				uri: uri.clone(),
 				range: rope_conv((start..start + name.len()).map_unit(ByteOffset), rope.slice(..)),
 			},
 			caller: None,
-			belongs: Belongs::Unknown,
+			belongs,
 		})
 		.collect()
+}
+
+/// Where `prop` is in the ids of the records of a field of one of `family`, or of its choices:
+/// `field_x_parcel__state` and `selection__x_parcel__state__draft`.
+fn field_records_in(contents: &str, family: &HashSet<ModelName>, prop: &str) -> Vec<usize> {
+	let is_name = |c: char| c.is_alphanumeric() || c == '_';
+	(contents.match_indices(&format!("__{prop}")))
+		.map(|(at, _)| at)
+		.filter(|&at| {
+			let rest = &contents[at + "__".len() + prop.len()..];
+			let id = &contents[..at];
+			let id = &id[id.trim_end_matches(is_name).len()..];
+			let Some(mangled) = id.strip_prefix("field_").or_else(|| id.strip_prefix("selection__")) else {
+				return false;
+			};
+			(rest.starts_with("__") || !rest.starts_with(is_name))
+				&& (family.iter()).any(|&model| _R(model).replace('.', "_") == mangled)
+		})
+		.map(|at| at + "__".len())
+		.collect()
+}
+
+/// Where `contents` has the name of `model`, not the first part of a longer one, and whether it is
+/// all of a string, an element or a value.
+pub(crate) fn places_of_model<'a>(contents: &'a str, model: &'a str) -> impl Iterator<Item = (usize, bool)> + 'a {
+	(names_in(contents, 0..contents.len(), model).into_iter()).filter_map(move |start| {
+		let before = contents[..start].chars().next_back();
+		let after = &contents[start + model.len()..];
+		// `sale.order` in `sale.order.line`, or in `x_sale.order`
+		let part = before == Some('.')
+			|| (after.strip_prefix('.'))
+				.is_some_and(|rest| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+		let quoted = matches!(before, Some('"' | '\'' | '>' | '.' | ',') | None)
+			&& matches!(after.chars().next(), Some('"' | '\'' | '<' | ',') | None);
+		(!part).then_some((start, quoted))
+	})
 }
 
 /// `xml_id` with its module, `current_module` if it has none.
@@ -757,6 +968,8 @@ pub(crate) enum Belongs {
 	Model(ModelName),
 	/// What it is used on is not known.
 	Unknown,
+	/// None: it is a word in a text.
+	Word,
 }
 
 /// A place naming a field or method; `caller` is set on calls of a method.
@@ -824,6 +1037,50 @@ fn enclosing_class(node: Node<'_>) -> Option<Node<'_>> {
 		node = current.parent();
 	}
 	None
+}
+
+/// The statement in the body of `class` that defines `prop`, whose name is at `start`.
+fn defined_in_class<'node>(class: Node<'node>, start: usize, prop: &str) -> Option<Node<'node>> {
+	let name = class.descendant_for_byte_range(start, start + prop.len())?;
+	let statement = name.parent()?;
+	let defines = match statement.kind() {
+		"function_definition" => statement.child_by_field_name("name") == Some(name),
+		"assignment" => statement.child_by_field_name("left") == Some(name),
+		_ => false,
+	};
+	(defines && enclosing_class(statement) == Some(class) && !within_function(statement, class)).then_some(statement)
+}
+
+/// Whether `node` is in a method of `class`.
+fn within_function(node: Node<'_>, class: Node<'_>) -> bool {
+	let mut outer = node.parent();
+	while let Some(current) = outer
+		&& current != class
+	{
+		if current.kind() == "function_definition" {
+			return true;
+		}
+		outer = current.parent();
+	}
+	false
+}
+
+/// The strings in what the body of `class` assigns to `attribute`.
+fn class_strings<'a>(class: Node<'_>, contents: &'a str, attribute: &str) -> Option<Vec<&'a str>> {
+	let body = class.child_by_field_name("body")?;
+	(body.named_children(&mut body.walk())).find_map(|statement| {
+		let assignment = statement.python_nth_named_child_matching::<0>("assignment")?;
+		let (left, right) = (
+			assignment.child_by_field_name("left")?,
+			assignment.child_by_field_name("right")?,
+		);
+		(&contents[left.byte_range()] == attribute).then(|| {
+			PreTravel::new(right)
+				.filter(|node| node.kind() == "string_content")
+				.map(|node| &contents[node.byte_range()])
+				.collect()
+		})
+	})
 }
 
 /// The models an Odoo class defines or extends: its `_name`, else its `_inherit`s.
