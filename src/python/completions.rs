@@ -86,6 +86,7 @@ impl Backend {
 	) -> anyhow::Result<Option<CompletionResponse>> {
 		let ByteOffset(offset) = rope_conv(params.text_document_position.position, rope);
 		let path = some!(params.text_document_position.text_document.uri.to_file_path());
+		let current_path = self.index.path_symbol(&path);
 		let Some(current_module) = self.index.find_module_of(&path) else {
 			debug!("no current module");
 			return Ok(None);
@@ -120,8 +121,7 @@ impl Backend {
 								let model = self.index.model_of_range(
 									root,
 									model.byte_range().map_unit(ByteOffset),
-									&contents,
-								)?;
+									&contents, current_path)?;
 								Some(_R(model))
 							};
 							model_filter = model()
@@ -227,8 +227,7 @@ impl Backend {
 											&& let Some(model_) = self.index.model_of_range(
 												root,
 												target_node.byte_range().map_unit(ByteOffset),
-												&contents,
-											) {
+												&contents, current_path) {
 											field_model = Some(model_);
 										}
 
@@ -321,7 +320,7 @@ impl Backend {
 									.resolve_subdomain_model_context(capture.node, offset, this_model.inner, &contents)
 									.or_else(|| this_model.inner.map(|s| s.to_string()));
 
-								return self.python_completions_for_prop(
+								return self.python_completions_for_prop(current_path, 
 									root,
 									match_,
 									offset,
@@ -335,7 +334,7 @@ impl Backend {
 								);
 							} else if let Some(cmdlist) = python_next_named_sibling(capture.node)
 								&& Backend::is_commandlist(cmdlist, offset)
-								&& let Some((needle, range, model)) = self.gather_commandlist(
+								&& let Some((needle, range, model)) = self.gather_commandlist(current_path, 
 									cmdlist,
 									root,
 									match_,
@@ -387,7 +386,7 @@ impl Backend {
 										} else {
 											(this_model.inner, None)
 										};
-										return self.python_completions_for_prop(
+										return self.python_completions_for_prop(current_path, 
 											root,
 											match_,
 											offset,
@@ -608,7 +607,7 @@ impl Backend {
 					match context {
 						DomainCompletionContext::Field { model, node } => {
 							// Field completion - use existing logic
-							return self.python_completions_for_prop(
+							return self.python_completions_for_prop(current_path, 
 								root,
 								match_,
 								offset,
@@ -829,7 +828,7 @@ impl Backend {
 							&& let Some(lhs) = parent.python_nth_named_child::<0>()
 							&& let Some((tid, _)) =
 								self.index
-									.type_of_range(root, dbg!(lhs).byte_range().map_unit(ByteOffset), &contents)
+									.type_of_range(root, dbg!(lhs).byte_range().map_unit(ByteOffset), &contents, current_path)
 							&& let Type::DictBag(dict) = type_cache().resolve(tid)
 						{
 							let mut items = MaxVec::new(completions_limit);
@@ -917,7 +916,7 @@ impl Backend {
 				if let Some((lhs, needle, range)) = Self::attribute_node_at_offset(offset, root, &contents)
 					&& let Some((tid, _scope)) =
 						self.index
-							.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
+							.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents, current_path)
 					&& matches!(type_cache().resolve(tid), Type::Env)
 				{
 					let mut items = MaxVec::new(completions_limit);
@@ -929,7 +928,7 @@ impl Backend {
 					})));
 				}
 
-				let (model, needle, range) = some!(self.attribute_at_offset(offset, root, &contents));
+				let (model, needle, range) = some!(self.attribute_at_offset(offset, root, &contents, current_path));
 				let mut items = MaxVec::new(completions_limit);
 				self.index.complete_property_name(
 					needle,
@@ -953,6 +952,7 @@ impl Backend {
 	/// `range` is the entire range of the mapped **string**, quotes included.
 	fn python_completions_for_prop(
 		&self,
+		current_path: Option<PathSymbol>,
 		root: Node,
 		match_: &QueryMatch,
 		offset: usize,
@@ -969,7 +969,7 @@ impl Backend {
 			model,
 			single_field,
 			range,
-		} = some!(self.gather_mapped(
+		} = some!(self.gather_mapped(current_path, 
 			root,
 			match_,
 			Some(offset),

@@ -6,14 +6,13 @@ use std::{
 	cell::RefCell,
 	fmt::{Debug, Write},
 	ops::ControlFlow,
-	sync::{Arc, OnceLock, atomic::Ordering},
+	sync::{Arc, OnceLock},
 };
 
 use dashmap::DashMap;
 use fomat_macros::fomat;
 use lasso::Spur;
 use ropey::Rope;
-use scopeguard::defer;
 use tracing::{instrument, trace};
 use tree_sitter::{Node, QueryCursor, StreamingIterator};
 
@@ -30,7 +29,6 @@ use crate::{
 };
 use ts_macros::query;
 
-mod scope;
 pub use scope::{ImportInfo, ImportMap, Scope};
 
 pub fn type_cache() -> &'static TypeCache {
@@ -56,11 +54,15 @@ macro_rules! _TR {
 	};
 }
 
+mod class;
+mod scope;
 /// A method or function whose return type is worked out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Callable {
 	Method(Spur, Symbol<Method>),
 	Function(PathSymbol, Symbol<crate::model::Function>),
+	/// An attribute or method of a class that is no model, by its hash.
+	Attribute(u64),
 }
 
 thread_local! {
@@ -533,15 +535,19 @@ pub fn parse_imports(root: Node, contents: &str) -> ImportMap {
 pub type ScopeControlFlow = ControlFlow<Option<Scope>, bool>;
 impl Index {
 	#[inline]
-	pub fn model_of_range(&self, node: Node<'_>, range: ByteRange, contents: &str) -> Option<ModelName> {
-		let (type_at_cursor, scope) = self.type_of_range(node, range, contents)?;
+	pub fn model_of_range(
+		&self,
+		node: Node<'_>,
+		range: ByteRange,
+		contents: &str,
+		current_path: Option<PathSymbol>,
+	) -> Option<ModelName> {
+		let (type_at_cursor, scope) = self.type_of_range(node, range, contents, current_path)?;
 		self.try_resolve_model(_TR!(type_at_cursor), &scope)
 	}
-	pub fn type_of_range(&self, root: Node<'_>, range: ByteRange, contents: &str) -> Option<(TypeId, Scope)> {
-		self.type_of_range_with_path(root, range, contents, None)
-	}
-
-	pub fn type_of_range_with_path(
+	/// `current_path` is the file `contents` is from: what it imports, and the base classes of a
+	/// test case, are looked up from there.
+	pub fn type_of_range(
 		&self,
 		root: Node<'_>,
 		range: ByteRange,
@@ -1198,6 +1204,8 @@ impl Index {
 					let iter = self.type_of_iterable(arg)?;
 					return Some(iter);
 				}
+				// form = Form(self.env[".."])
+				"Form" => return self.type_of(dig!(call, [1].[0])?, scope, contents),
 				"super" => {}
 				func_name => {
 					// Try to look up as a module-level function
@@ -1240,8 +1248,14 @@ impl Index {
 			};
 		}
 
-		let func = self.type_of(func, scope, contents)?;
+		let Some(func) = self.type_of(func, scope, contents) else {
+			let class = class::plain_class_of_self(func.child_by_field_name("object")?, contents)?;
+			let method = &contents[func.child_by_field_name("attribute")?.byte_range()];
+			return self.plain_class_method_rtype(class, contents, scope.current_path, method);
+		};
 		match _TR!(func) {
+			// self.env(user=..)
+			Type::Env => Some(func),
 			Type::RefFn => {
 				let xml_id = dig!(call, [1].[0].string_content[1])?;
 				let record = self.records.get(&_G(&contents[xml_id.byte_range()])?)?;
@@ -1441,8 +1455,7 @@ impl Index {
 					_ => None,
 				}
 			}
-			Type::Env
-			| Type::HttpRequest
+			Type::HttpRequest
 			| Type::Value
 			| Type::PyBuiltin(..)
 			| Type::Dict(..)
@@ -1511,10 +1524,13 @@ impl Index {
 	#[instrument(level = "debug", skip_all, ret)]
 	fn type_of_attribute_node(&self, attribute: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
 		let lhs = attribute.python_nth_named_child::<0>()?;
-		let lhsid = self.type_of(lhs, scope, contents)?;
-		let lhs = _TR!(lhsid);
 		let rhs = attribute.python_nth_named_child::<1>()?;
 		let attrname = &contents[rhs.byte_range()];
+		let Some(lhsid) = self.type_of(lhs, scope, contents) else {
+			let class = class::plain_class_of_self(lhs, contents)?;
+			return self.plain_class_attribute(class, contents, scope.current_path, attrname);
+		};
+		let lhs = _TR!(lhsid);
 		match &contents[rhs.byte_range()] {
 			"env" if matches!(lhs, Type::Model(..) | Type::HttpRequest) => Some(Type::Env),
 			"__class__" if matches!(lhs, Type::Model(..)) => Some(lhs.clone()),
@@ -2006,28 +2022,10 @@ impl Index {
 		drop(model_entry);
 		let location = location?;
 
-		let ast;
-		let contents;
-		let end_offset: ByteOffset;
-		let path = location.path.to_path();
-		if let Some(cached) = self.ast_cache.get(&path) {
-			end_offset = rope_conv(location.range.end, cached.rope.slice(..));
-			ast = cached.tree.clone();
-			contents = String::from(cached.rope.clone());
-		} else {
-			contents = test_utils::fs::read_to_string(location.path.to_path()).unwrap();
-			let rope = Rope::from_str(&contents);
-			end_offset = rope_conv(location.range.end, rope.slice(..));
-			let mut parser = python_parser();
-			ast = parser.parse(contents.as_bytes(), None)?;
-			self.ast_cache.insert(
-				path,
-				Arc::new(crate::index::AstCacheItem {
-					tree: ast.clone(),
-					rope,
-				}),
-			);
-		}
+		let source = self.parsed_file(&location.path.to_path())?;
+		let end_offset: ByteOffset = rope_conv(location.range.end, source.rope.slice(..));
+		let ast = &source.tree;
+		let contents = String::from(&source.rope);
 
 		/// Checks if a return statement belongs to the given function scope,
 		/// not to a nested function definition.
@@ -2135,33 +2133,13 @@ impl Index {
 			return Some(tid);
 		}
 
-		let ast;
-		let contents;
-		let file_path = location.path.to_path();
-
-		if let Some(cached) = self.ast_cache.get(&file_path) {
-			ast = cached.tree.clone();
-			contents = String::from(cached.rope.clone());
-		} else {
-			let Ok(file_contents) = test_utils::fs::read_to_string(file_path.clone()) else {
-				return None;
-			};
-			contents = file_contents;
-			let rope = Rope::from_str(&contents);
-			let mut parser = python_parser();
-			ast = parser.parse(contents.as_bytes(), None)?;
-			self.ast_cache.insert(
-				file_path,
-				Arc::new(crate::index::AstCacheItem {
-					tree: ast.clone(),
-					rope,
-				}),
-			);
-		}
+		let source = self.parsed_file(&location.path.to_path())?;
+		let ast = &source.tree;
+		let contents = String::from(&source.rope);
 
 		// Find the function definition node
 		// Use end_offset - 1 to ensure we're inside the function body, not at the very end
-		let end_offset: ByteOffset = rope_conv(location.range.end, Rope::from_str(&contents).slice(..));
+		let end_offset: ByteOffset = rope_conv(location.range.end, source.rope.slice(..));
 		let search_offset = end_offset.0.saturating_sub(1);
 		let fn_scope_start = ast
 			.root_node()

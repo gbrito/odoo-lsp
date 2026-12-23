@@ -114,6 +114,7 @@ impl Backend {
 			range: rope_conv(range.map_unit(ByteOffset), rope.slice(..)),
 		};
 		let in_family = |model: Spur| family.contains(&ModelName::from(model));
+		let current_path = self.index.path_symbol(file);
 		let mut uses = vec![];
 
 		// self.prop, record.prop()
@@ -133,7 +134,7 @@ impl Backend {
 			let Some(top) = top_level_stmt(root, object.end_byte()) else {
 				continue;
 			};
-			let model = (self.index).model_of_range(top, object.byte_range().map_unit(ByteOffset), contents);
+			let model = (self.index).model_of_range(top, object.byte_range().map_unit(ByteOffset), contents, current_path);
 			if !model.is_some_and(|model| in_family(model.into())) {
 				continue;
 			}
@@ -182,7 +183,7 @@ impl Backend {
 						continue;
 					}
 					let Some((needle, model)) =
-						self.property_at(root, match_, capture, start, this_model.inner, contents)
+						self.property_at(current_path, root, match_, capture, start, this_model.inner, contents)
 					else {
 						continue;
 					};

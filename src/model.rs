@@ -7,7 +7,6 @@ use std::fmt::Display;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::RwLock;
-use std::sync::atomic::AtomicBool;
 
 use dashmap::DashMap;
 use dashmap::mapref::one::{Ref, RefMut};

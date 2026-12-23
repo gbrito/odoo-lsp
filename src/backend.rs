@@ -995,7 +995,7 @@ impl Backend {
 					PathSymbol::strip_root(root_spur, &file_path)
 				});
 
-				let (type_id, _) = some!((self.index).type_of_range_with_path(
+				let (type_id, _) = some!((self.index).type_of_range(
 					root,
 					needle.byte_range().map_unit(ByteOffset),
 					&contents,

@@ -135,8 +135,11 @@ pub struct Index {
 	/// Cache for transitive dependencies to avoid recalculation
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
-	#[default(_code = "Cache::new(16)")]
+	#[default(_code = "Cache::new(64)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
+	/// Types of what classes that are no models keep on `self`, by a hash of the class
+	#[default(_code = "Cache::new(16384)")]
+	pub(crate) class_types: Cache<u64, Option<crate::analyze::TypeId>>,
 	/// Call graph for call hierarchy support
 	pub call_graph: crate::call_graph::CallGraph,
 }
@@ -156,6 +159,8 @@ fn queue<T>() -> Queue<T> {
 pub struct AstCacheItem {
 	pub tree: tree_sitter::Tree,
 	pub rope: Rope,
+	/// When the file was last changed, and its size.
+	pub stamp: Option<(Option<std::time::SystemTime>, u64)>,
 }
 
 pub type ModuleName = Symbol<ModuleEntry>;
@@ -222,6 +227,7 @@ impl Index {
 		self.unloaded_auto_install.clear();
 		self.transitive_deps_cache.clear();
 		self.ast_cache.invalidate_all();
+		self.class_types.invalidate_all();
 		self.call_graph.clear();
 	}
 	pub fn delete_marked_entries(&self) {
@@ -1350,6 +1356,12 @@ impl Index {
 			}
 		}
 		None
+	}
+
+	/// `path` relative to the root it is in, if it is in one.
+	pub fn path_symbol(&self, path: &Path) -> Option<crate::index::PathSymbol> {
+		let root = self.find_root_of(path)?;
+		Some(PathSymbol::strip_root(_I(root.to_string_lossy()), path))
 	}
 
 	pub fn find_root_from_module(&self, key: ModuleName) -> Option<PathBuf> {

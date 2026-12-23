@@ -58,6 +58,7 @@ impl Backend {
 			|range: core::ops::Range<usize>| damage_zone.as_ref().map(|zone| zone.intersects(range)).unwrap_or(true);
 
 		let module = self.index.find_module_of(Path::new(path));
+		let current_path = self.index.path_symbol(Path::new(path));
 
 		// Diagnose missing imports
 		self.diagnose_python_imports(diagnostics, &contents, ast.root_node());
@@ -220,7 +221,7 @@ impl Backend {
 					}
 					Some(PyCompletions::Mapped) => {
 						// First validate the field name
-						self.diagnose_mapped(
+						self.diagnose_mapped(current_path, 
 							rope,
 							diagnostics,
 							&contents,
@@ -231,7 +232,7 @@ impl Backend {
 							true,
 						);
 						// Then validate the operator and subdomain if applicable
-						self.diagnose_domain_tuple_from_field(
+						self.diagnose_domain_tuple_from_field(current_path, 
 							rope,
 							diagnostics,
 							&contents,
@@ -264,7 +265,7 @@ impl Backend {
 			// post-process for field_descriptors
 			for &(descriptor, node) in &field_descriptors {
 				match descriptor {
-					"compute" | "search" | "inverse" | "related" => self.diagnose_mapped(
+					"compute" | "search" | "inverse" | "related" => self.diagnose_mapped(current_path, 
 						rope,
 						diagnostics,
 						&contents,
@@ -308,7 +309,7 @@ impl Backend {
 							continue;
 						};
 
-						self.diagnose_domain(
+						self.diagnose_domain(current_path, 
 							rope,
 							diagnostics,
 							&contents,
@@ -860,6 +861,7 @@ impl Backend {
 
 	pub(crate) fn diagnose_mapped(
 		&self,
+		current_path: Option<PathSymbol>,
 		rope: RopeSlice<'_>,
 		diagnostics: &mut Vec<Diagnostic>,
 		contents: &str,
@@ -874,7 +876,7 @@ impl Backend {
 			model,
 			single_field,
 			mut range,
-		}) = self.gather_mapped(
+		}) = self.gather_mapped(current_path, 
 			root,
 			match_,
 			None,
@@ -980,6 +982,7 @@ impl Backend {
 	#[allow(clippy::too_many_arguments)]
 	fn diagnose_domain(
 		&self,
+		current_path: Option<PathSymbol>,
 		rope: RopeSlice<'_>,
 		diagnostics: &mut Vec<Diagnostic>,
 		contents: &str,
@@ -1015,7 +1018,7 @@ impl Backend {
 						child
 					};
 
-					self.diagnose_domain_tuple(
+					self.diagnose_domain_tuple(current_path, 
 						rope,
 						diagnostics,
 						contents,
@@ -1141,6 +1144,7 @@ impl Backend {
 	#[allow(clippy::too_many_arguments)]
 	fn diagnose_domain_tuple_from_field(
 		&self,
+		current_path: Option<PathSymbol>,
 		rope: RopeSlice<'_>,
 		diagnostics: &mut Vec<Diagnostic>,
 		contents: &str,
@@ -1160,7 +1164,7 @@ impl Backend {
 				return;
 			};
 			// Fall through with tuple_node from parenthesized context
-			return self.diagnose_domain_tuple_operator(
+			return self.diagnose_domain_tuple_operator(current_path, 
 				rope,
 				diagnostics,
 				contents,
@@ -1173,7 +1177,7 @@ impl Backend {
 			);
 		};
 
-		self.diagnose_domain_tuple_operator(
+		self.diagnose_domain_tuple_operator(current_path, 
 			rope,
 			diagnostics,
 			contents,
@@ -1190,6 +1194,7 @@ impl Backend {
 	#[allow(clippy::too_many_arguments)]
 	fn diagnose_domain_tuple_operator(
 		&self,
+		current_path: Option<PathSymbol>,
 		rope: RopeSlice<'_>,
 		diagnostics: &mut Vec<Diagnostic>,
 		contents: &str,
@@ -1341,7 +1346,7 @@ impl Backend {
 			if let Some(sub_comodel) = self.index.models.get_field_comodel(model_name, base_field_name) {
 				let sub_comodel_name = _R(sub_comodel);
 				// Recurse into the subdomain
-				self.diagnose_domain(
+				self.diagnose_domain(current_path, 
 					rope,
 					diagnostics,
 					contents,
@@ -1379,6 +1384,7 @@ impl Backend {
 	#[allow(clippy::too_many_arguments)]
 	fn diagnose_domain_tuple(
 		&self,
+		current_path: Option<PathSymbol>,
 		rope: RopeSlice<'_>,
 		diagnostics: &mut Vec<Diagnostic>,
 		contents: &str,
@@ -1400,7 +1406,7 @@ impl Backend {
 		if let Some(field_node) = field_node
 			&& field_node.kind() == "string"
 		{
-			self.diagnose_mapped(
+			self.diagnose_mapped(current_path, 
 				rope,
 				diagnostics,
 				contents,
@@ -1541,7 +1547,7 @@ impl Backend {
 			if let Some(sub_comodel) = self.index.models.get_field_comodel(comodel_name, base_field_name) {
 				let sub_comodel_name = _R(sub_comodel);
 				// Recurse into the subdomain with the resolved comodel
-				self.diagnose_domain(
+				self.diagnose_domain(current_path, 
 					rope,
 					diagnostics,
 					contents,

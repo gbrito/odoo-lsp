@@ -535,6 +535,7 @@ impl Backend {
 	#[instrument(level = "debug", skip_all, ret, fields(range_content = &contents[range.clone()]))]
 	fn gather_mapped<'text>(
 		&self,
+		current_path: Option<PathSymbol>,
 		root: Node,
 		match_: &tree_sitter::QueryMatch,
 		offset: Option<usize>,
@@ -585,7 +586,7 @@ impl Backend {
 		if let Some(local_model) = match_.nodes_for_capture_index(PyCompletions::MappedTarget as _).next() {
 			// Try to resolve the model from the target expression
 			if let Some(model_) =
-				(self.index).model_of_range(root, local_model.byte_range().map_unit(ByteOffset), contents)
+				(self.index).model_of_range(root, local_model.byte_range().map_unit(ByteOffset), contents, current_path)
 			{
 				model = _R(model_);
 			} else if let Some(this_model) = &this_model {
@@ -636,6 +637,7 @@ impl Backend {
 	/// and the model it belongs to, resolved the way go-to-definition does.
 	pub(crate) fn property_at(
 		&self,
+		current_path: Option<PathSymbol>,
 		root_node: Node,
 		match_: &QueryMatch,
 		capture: &QueryCapture,
@@ -658,13 +660,13 @@ impl Backend {
 			PyCompletions::Mapped => {
 				if range.contains_end(offset) {
 					let mapped =
-						self.gather_mapped(root, match_, Some(offset), range, this_model, contents, false, None)?;
+						self.gather_mapped(current_path, root, match_, Some(offset), range, this_model, contents, false, None)?;
 					resolve(mapped)
 				} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
 					&& Backend::is_commandlist(cmdlist, offset)
 				{
 					let (needle, _, model) =
-						self.gather_commandlist(cmdlist, root, match_, offset, range, this_model, contents, false)?;
+						self.gather_commandlist(current_path, cmdlist, root, match_, offset, range, this_model, contents, false)?;
 					Some((needle.to_string(), model))
 				} else {
 					None
@@ -684,7 +686,7 @@ impl Backend {
 						} else {
 							this_model
 						};
-						let mapped = self.gather_mapped(
+						let mapped = self.gather_mapped(current_path, 
 							root,
 							match_,
 							Some(offset),
@@ -734,7 +736,7 @@ impl Backend {
 							}
 						};
 						// same as PyCompletions::Mapped, but resolved against the comodel
-						let mapped = self.gather_mapped(
+						let mapped = self.gather_mapped(current_path, 
 							root,
 							match_,
 							Some(offset),
@@ -760,6 +762,7 @@ impl Backend {
 	) -> anyhow::Result<Option<Location>> {
 		let uri = &params.text_document_position_params.text_document.uri;
 		let file_path = uri_to_path(uri)?;
+		let current_path = self.index.path_symbol(&file_path);
 		let file_path_str = file_path.to_str().unwrap();
 		let ast = self
 			.ast_map
@@ -831,7 +834,7 @@ impl Backend {
 					}
 					Some(PyCompletions::Mapped) => {
 						if let Some((needle, model)) =
-							self.property_at(root_node, match_, capture, offset, this_model.inner, &contents)
+							self.property_at(current_path, root_node, match_, capture, offset, this_model.inner, &contents)
 						{
 							return self.index.jump_def_property_name(&needle, _R(model));
 						}
@@ -855,7 +858,7 @@ impl Backend {
 								return self.index.jump_def_model(&slice);
 							}
 							Ok(FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName | FD::Domain) => {
-								let (needle, model) = some!(self.property_at(
+								let (needle, model) = some!(self.property_at(current_path, 
 									root_node,
 									match_,
 									capture,
@@ -919,13 +922,13 @@ impl Backend {
 		if let Some((lhs, attr, _range)) = Self::attribute_node_at_offset(offset, root, &contents)
 			&& let Some((tid, _scope)) =
 				self.index
-					.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
+					.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents, current_path)
 			&& matches!(type_cache().resolve(tid), Type::Env)
 		{
 			return self.index.jump_def_env_attribute(attr);
 		}
 
-		let (model, prop, _) = some!(self.attribute_at_offset(offset, root, &contents));
+		let (model, prop, _) = some!(self.attribute_at_offset(offset, root, &contents, current_path));
 		self.index.jump_def_property_name(prop, model)
 	}
 
@@ -1076,9 +1079,10 @@ impl Backend {
 		offset: usize,
 		root: Node<'out>,
 		contents: &'out str,
+		current_path: Option<PathSymbol>,
 	) -> Option<(&'out str, &'out str, core::ops::Range<usize>)> {
 		let (lhs, field, range) = Self::attribute_node_at_offset(offset, root, contents)?;
-		let model = (self.index).model_of_range(root, lhs.byte_range().map_unit(ByteOffset), contents)?;
+		let model = (self.index).model_of_range(root, lhs.byte_range().map_unit(ByteOffset), contents, current_path)?;
 		Some((_R(model), field, range))
 	}
 	/// Resolves the attribute at the cursor offset.
@@ -1174,6 +1178,7 @@ impl Backend {
 		let ByteOffset(offset) = rope_conv(params.text_document_position.position, rope);
 		let uri = &params.text_document_position.text_document.uri;
 		let file_path = uri_to_path(uri)?;
+		let current_path = self.index.path_symbol(&file_path);
 		let file_path_str = file_path.to_str().unwrap();
 		let ast = self
 			.ast_map
@@ -1249,7 +1254,7 @@ impl Backend {
 								return self.model_references(&path, &slice.into());
 							}
 							Ok(FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName | FD::Domain) => {
-								let (needle, model) = some!(self.property_at(
+								let (needle, model) = some!(self.property_at(current_path, 
 									root_node,
 									match_,
 									capture,
@@ -1284,7 +1289,7 @@ impl Backend {
 					}
 					Some(PyCompletions::Mapped) => {
 						if let Some((needle, model)) =
-							self.property_at(root_node, match_, capture, offset, this_model.inner, &contents)
+							self.property_at(current_path, root_node, match_, capture, offset, this_model.inner, &contents)
 						{
 							return self.property_references(&path, _R(model), &needle);
 						}
@@ -1306,7 +1311,7 @@ impl Backend {
 		}
 
 		let root = some!(top_level_stmt(root_node, offset));
-		if let Some((model, prop, _)) = self.attribute_at_offset(offset, root, &contents) {
+		if let Some((model, prop, _)) = self.attribute_at_offset(offset, root, &contents, current_path) {
 			return self.property_references(&path, model, prop);
 		}
 		// the name of a field or method where it is defined
@@ -1584,6 +1589,7 @@ impl Backend {
 	pub fn python_hover(&self, params: HoverParams, rope: RopeSlice<'_>) -> anyhow::Result<Option<Hover>> {
 		let uri = &params.text_document_position_params.text_document.uri;
 		let file_path = uri_to_path(uri)?;
+		let current_path = self.index.path_symbol(&file_path);
 		let file_path_str = file_path.to_str().unwrap();
 		let ast = self
 			.ast_map
@@ -1621,7 +1627,7 @@ impl Backend {
 					}
 					Some(PyCompletions::Mapped) => {
 						if range.contains(&offset) {
-							let mapped = some!(self.gather_mapped(
+							let mapped = some!(self.gather_mapped(current_path, 
 								root,
 								match_,
 								Some(offset),
@@ -1647,7 +1653,7 @@ impl Backend {
 						} else if let Some(cmdlist) = python_next_named_sibling(capture.node)
 							&& Backend::is_commandlist(cmdlist, offset)
 						{
-							let (needle, range, model) = some!(self.gather_commandlist(
+							let (needle, range, model) = some!(self.gather_commandlist(current_path, 
 								cmdlist,
 								root,
 								match_,
@@ -1710,7 +1716,7 @@ impl Backend {
 							} else {
 								this_model.inner
 							};
-							let mapped = some!(self.gather_mapped(
+							let mapped = some!(self.gather_mapped(current_path, 
 								root,
 								match_,
 								Some(offset),
@@ -1786,14 +1792,14 @@ impl Backend {
 		if let Some((lhs, attr, range)) = Self::attribute_node_at_offset(offset, root, &contents)
 			&& let Some((tid, _scope)) =
 				self.index
-					.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents)
+					.type_of_range(root, lhs.byte_range().map_unit(ByteOffset), &contents, current_path)
 			&& matches!(type_cache().resolve(tid), Type::Env)
 		{
 			let lsp_range = Some(rope_conv(range.map_unit(ByteOffset), rope));
 			return self.index.hover_env_attribute(attr, lsp_range);
 		}
 
-		if let Some((model, prop, range)) = self.attribute_at_offset(offset, root, &contents) {
+		if let Some((model, prop, range)) = self.attribute_at_offset(offset, root, &contents, current_path) {
 			let lsp_range = Some(rope_conv(range.map_unit(ByteOffset), rope));
 			return self.index.hover_property_name(prop, model, lsp_range);
 		}
@@ -1803,7 +1809,7 @@ impl Backend {
 		let needle = some!(root.named_descendant_for_byte_range(offset, offset));
 		let lsp_range = span_conv(needle.range());
 		let (type_, scope) =
-			some!((self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents));
+			some!((self.index).type_of_range(root, needle.byte_range().map_unit(ByteOffset), &contents, current_path));
 		if let Some(model) = self.index.try_resolve_model(type_cache().resolve(type_), &scope) {
 			let model = _R(model);
 			let identifier = (needle.kind() == "identifier").then(|| &contents[needle.byte_range()]);
@@ -1868,6 +1874,7 @@ impl Backend {
 		let uri = &params.text_document_position_params.text_document.uri;
 		let document = some!((self.documents).get(uri.path().as_str()));
 		let file_path = uri_to_path(uri)?;
+		let current_path = self.index.path_symbol(&file_path);
 		let ast = some!((self.ast_map).get(file_path.to_str().unwrap()));
 		let contents = Cow::from(&document.rope);
 
@@ -1911,7 +1918,7 @@ impl Backend {
 
 		let callee = some!(args.prev_named_sibling());
 		let Some((tid, _)) =
-			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents)
+			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents, current_path)
 		else {
 			return Ok(None);
 		};
@@ -2145,6 +2152,7 @@ impl Backend {
 	#[instrument(skip_all, fields(offset))]
 	fn gather_commandlist<'text>(
 		&self,
+		current_path: Option<PathSymbol>,
 		cmdlist: Node,
 		root: Node,
 		match_: &tree_sitter::QueryMatch,
@@ -2243,7 +2251,7 @@ impl Backend {
 			// Normal case - complete the field name
 			let Mapped {
 				needle, model, range, ..
-			} = self.gather_mapped(
+			} = self.gather_mapped(current_path, 
 				root,
 				match_,
 				Some(offset),

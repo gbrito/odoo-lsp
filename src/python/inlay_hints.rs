@@ -121,7 +121,7 @@ impl Backend {
 						let root = top_level_stmt(ast.root_node(), byte_range.start).unwrap_or(ast.root_node());
 
 						// Infer type of the right-hand side
-						let type_result = self.index.type_of_range_with_path(
+						let type_result = self.index.type_of_range(
 							root,
 							value.byte_range().map_unit(ByteOffset),
 							&contents,
@@ -169,7 +169,7 @@ impl Backend {
 						let root = top_level_stmt(ast.root_node(), byte_range.start).unwrap_or(ast.root_node());
 
 						// Infer type of the iterable and extract element type
-						let type_result = self.index.type_of_range_with_path(
+						let type_result = self.index.type_of_range(
 							root,
 							iterable.byte_range().map_unit(ByteOffset),
 							&contents,
@@ -210,7 +210,7 @@ impl Backend {
 
 						let root = top_level_stmt(ast.root_node(), byte_range.start).unwrap_or(ast.root_node());
 
-						let type_result = self.index.type_of_range_with_path(
+						let type_result = self.index.type_of_range(
 							root,
 							iterable.byte_range().map_unit(ByteOffset),
 							&contents,
