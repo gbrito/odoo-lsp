@@ -23,9 +23,7 @@ use crate::{
 	model::{Method, ModelName, PropertyInfo},
 	prelude::PathSymbol,
 	test_utils,
-	utils::{
-		ByteOffset, ByteRange, PreTravel, RangeExt, TryResultExt, python_next_named_sibling, python_parser, rope_conv,
-	},
+	utils::{ByteOffset, ByteRange, PreTravel, RangeExt, TryResultExt, python_parser, rope_conv},
 };
 use ts_macros::query;
 
@@ -548,6 +546,17 @@ impl Index {
 		let (type_at_cursor, scope) = self.type_of_range(node, range, contents, current_path)?;
 		self.try_resolve_model(_TR!(type_at_cursor), &scope)
 	}
+	/// As [`model_of_range`](Self::model_of_range), if it can be no other model.
+	pub fn sure_model_of_range(
+		&self,
+		node: Node<'_>,
+		range: ByteRange,
+		contents: &str,
+		current_path: Option<PathSymbol>,
+	) -> Option<ModelName> {
+		let (type_at_cursor, scope) = self.type_of_range(node, range, contents, current_path)?;
+		self.sure_model(_TR!(type_at_cursor), &scope)
+	}
 	/// `current_path` is the file `contents` is from: what it imports, and the base classes of a
 	/// test case, are looked up from there.
 	pub fn type_of_range(
@@ -634,46 +643,52 @@ impl Index {
 			return ControlFlow::Break(Some(core::mem::take(scope)));
 		}
 		match node.kind() {
+			"block" => {
+				if let Some(leaves) = branch_before(node, offset) {
+					if leaves {
+						scope.enter(true);
+					} else {
+						scope.enter_branch();
+					}
+					return ControlFlow::Continue(true);
+				}
+			}
 			"assignment" | "named_expression" => {
-				// (_ left right)
-				let lhs = node.python_nth_named_child::<0>().unwrap();
-				if lhs.kind() == "identifier"
-					&& let rhs = python_next_named_sibling(lhs).expect(format_loc!("rhs"))
-					&& let Some(id) = self.type_of(rhs, scope, contents)
-				{
-					let lhs = &contents[lhs.byte_range()];
-					scope.insert(lhs.to_string(), _TR!(id).clone());
-				} else if lhs.kind() == "subscript"
+				let side =
+					|field: &str, or: &str| (node.child_by_field_name(field)).or_else(|| node.child_by_field_name(or));
+				// `rec: Model` has no value, and in `rec = rec.partner_id` the second one is still the old
+				let (Some(lhs), Some(rhs)) = (side("left", "name"), side("right", "value")) else {
+					return ControlFlow::Continue(false);
+				};
+				if rhs.byte_range().contains_end(offset) {
+					return ControlFlow::Continue(false);
+				}
+				if lhs.kind() == "subscript"
 					&& let Some(map) = dig!(lhs, identifier)
 					&& let Some(key) = dig!(lhs, string[1].string_content[1])
-					&& let Some(rhs) = python_next_named_sibling(lhs)
 					&& let type_ = self.type_of(rhs, scope, contents)
 					&& let Some(Type::DictBag(properties)) = scope.get_mut(&contents[map.byte_range()])
 				{
 					let type_ = type_.unwrap_or_else(|| _T!(Type::Value));
 					let key = &contents[key.byte_range()];
 					properties.set_key(key.into(), type_);
-				} else if lhs.kind() == "pattern_list"
-					&& let Some(rhs) = python_next_named_sibling(lhs)
-					&& let Some(type_) = self.type_of(rhs, scope, contents)
-				{
-					self.destructure_into_patternlist_like(lhs, type_, scope, contents);
+				} else if !matches!(lhs.kind(), "attribute" | "subscript") {
+					self.bind(lhs, self.type_of(rhs, scope, contents), scope, contents);
 				}
 			}
 			"for_statement" => {
 				// (for_statement left right body)
-				scope.enter(true);
-				let lhs = node.python_nth_named_child::<0>().unwrap();
-
-				if let Some(rhs) = python_next_named_sibling(lhs)
-					&& let Some(type_) = self.type_of(rhs, scope, contents)
-					&& let Some(inner) = self.type_of_iterable(type_)
+				scope.enter_branch();
+				if let (Some(lhs), Some(rhs)) = (node.child_by_field_name("left"), node.child_by_field_name("right"))
+					&& !rhs.byte_range().contains_end(offset)
 				{
-					self.destructure_into_patternlist_like(lhs, inner, scope, contents);
+					let each = (self.type_of(rhs, scope, contents)).and_then(|type_| self.type_of_iterable(type_));
+					self.bind(lhs, each, scope, contents);
 				}
 				return ControlFlow::Continue(true);
 			}
 			"function_definition" => {
+				let function = node;
 				let mut inherit_super = false;
 				let mut node = node;
 				while let Some(parent) = node.parent() {
@@ -688,40 +703,28 @@ impl Index {
 					break;
 				}
 				scope.enter(inherit_super);
+				if is_nested_function(function) {
+					self.bind_parameters(function, scope, contents);
+				}
 				return ControlFlow::Continue(true);
 			}
 			"list_comprehension" | "set_comprehension" | "dictionary_comprehension" | "generator_expression"
 				if node.byte_range().contains(&offset) =>
 			{
-				// (_ body: _ (for_in_clause left: _ right: _))
-				let for_in = node.python_nth_named_child::<1>().unwrap();
-				if let Some(lhs) = for_in.child_by_field_name("left")
-					&& let Some(rhs) = for_in.child_by_field_name("right")
-					&& let Some(tid) = self.type_of(rhs, scope, contents)
-					&& let Some(inner) = self.type_of_iterable(tid)
-				{
-					self.destructure_into_patternlist_like(lhs, inner, scope, contents);
-				}
+				self.bind_comprehension(node, Some(offset), scope, contents);
 			}
-			"call" if node.byte_range().contains_end(offset) => {
+			"lambda" if node.byte_range().contains_end(offset) => {
+				let records = self.mapped_over(node, scope, contents);
+				self.bind_parameters(node, scope, contents);
 				// model.{mapped,filtered,sorted,*}(lambda rec: ..)
-				let query = MappedCall::query();
-				let mut cursor = QueryCursor::new();
-				let mut matches = cursor.matches(query, node, contents.as_bytes());
-				if let Some(mapped_call) = matches.next()
-					&& let callee = mapped_call
-						.nodes_for_capture_index(MappedCall::Callee as _)
-						.next()
-						.unwrap() && let Some(tid) = self.type_of(callee, scope, contents)
+				if let Some(records) = records
+					&& let Some(rec) = dig!(node, lambda_parameters.identifier)
 				{
-					let iter = mapped_call
-						.nodes_for_capture_index(MappedCall::Iter as _)
-						.next()
-						.unwrap();
-					let iter = &contents[iter.byte_range()];
-					scope.insert(iter.to_string(), _TR!(tid).clone());
+					self.bind(rec, Some(records), scope, contents);
 				}
 			}
+			// what it adds to a list is not there yet
+			"call" if node.byte_range().contains_end(offset) => {}
 			"call" => {
 				let query = PythonBuiltinCall::query();
 				let mut cursor = QueryCursor::new();
@@ -795,33 +798,21 @@ impl Index {
 			}
 			"with_statement" => {
 				// with Form(self.env['..']) as alias:
-				// TODO: Support more structures as needed
 				// (with_statement
 				// 	 (with_clause
 				//     (with_item
 				//       (as_pattern
 				//         (call (identifier) ..)
 				//         (as_pattern_target (identifier))))))
-				if let Some(value) = dig!(node, with_clause.with_item.as_pattern.call)
-					&& let Some(target) = python_next_named_sibling(value)
-					&& target.kind() == "as_pattern_target"
-					&& let Some(alias) = dig!(target, identifier)
-					&& let Some(callee) = value.python_nth_named_child::<0>()
-				{
-					// TODO: Remove this hardcoded case
-					if callee.kind() == "identifier"
-						&& "Form" == &contents[callee.byte_range()]
-						&& let Some(first_arg) = value
-							.python_nth_named_child::<1>()
-							.expect("call node must have argument_list")
-							.python_nth_named_child::<0>()
-						&& let Some(type_) = self.type_of(first_arg, scope, contents)
-					{
-						let alias = &contents[alias.byte_range()];
-						scope.insert(alias.to_string(), _TR!(type_).clone());
-					} else if let Some(type_) = self.type_of(value, scope, contents) {
-						let alias = &contents[alias.byte_range()];
-						scope.insert(alias.to_string(), _TR!(type_).clone());
+				if let Some(clause) = dig!(node, with_clause) {
+					for item in clause.named_children(&mut clause.walk()) {
+						if let Some(as_pattern) = dig!(item, as_pattern)
+							&& let Some(value) = as_pattern.python_nth_named_child::<0>()
+							&& let Some(target) = dig!(as_pattern, as_pattern_target[1])
+							&& let Some(alias) = target.python_nth_named_child::<0>()
+						{
+							self.bind(alias, self.type_of(value, scope, contents), scope, contents);
+						}
 					}
 				}
 			}
@@ -978,7 +969,7 @@ impl Index {
 					return Some(_T!(Type::Super));
 				}
 				if let Some(type_) = scope.get(key) {
-					return Some(_T!(type_.clone()));
+					return (*type_ != Type::Value).then(|| _T!(type_.clone()));
 				}
 				if key == "request" {
 					return Some(_T!(Type::HttpRequest));
@@ -1138,14 +1129,67 @@ impl Index {
 		}
 	}
 	fn comprehension_scope(&self, node: Node, scope: &Scope, contents: &str) -> Option<Scope> {
-		let for_in = dig!(node, for_in_clause[1])?;
-		let lhs = for_in.child_by_field_name("left")?;
-		let rhs = for_in.child_by_field_name("right")?;
-		let iter_ty = self.type_of(rhs, scope, contents)?;
-		let inner = self.type_of_iterable(iter_ty)?;
 		let mut comprehension_scope = Scope::new(Some(scope.clone()));
-		self.destructure_into_patternlist_like(lhs, inner, &mut comprehension_scope, contents);
+		self.bind_comprehension(node, None, &mut comprehension_scope, contents);
 		Some(comprehension_scope)
+	}
+	/// Binds the names a comprehension is over: those of its clauses before the one that has
+	/// `offset` in what it goes through.
+	fn bind_comprehension(&self, node: Node, offset: Option<usize>, scope: &mut Scope, contents: &str) {
+		// (_ body: _ (for_in_clause left: _ right: _) ..)
+		for clause in node.named_children(&mut node.walk()) {
+			if clause.kind() == "for_in_clause"
+				&& let (Some(lhs), Some(rhs)) =
+					(clause.child_by_field_name("left"), clause.child_by_field_name("right"))
+			{
+				if offset.is_some_and(|offset| rhs.byte_range().contains_end(offset)) {
+					return;
+				}
+				let each = (self.type_of(rhs, scope, contents)).and_then(|type_| self.type_of_iterable(type_));
+				self.bind(lhs, each, scope, contents);
+			}
+		}
+	}
+	/// The type of `records` in `records.filtered(lambda rec: ..)`, by the lambda.
+	fn mapped_over(&self, lambda: Node, scope: &Scope, contents: &str) -> Option<TypeId> {
+		let mut call = lambda.parent()?;
+		while matches!(call.kind(), "argument_list" | "keyword_argument") {
+			call = call.parent()?;
+		}
+		if call.kind() != "call" {
+			return None;
+		}
+		let mut cursor = QueryCursor::new();
+		let mut matches = cursor.matches(MappedCall::query(), call, contents.as_bytes());
+		while let Some(mapped) = matches.next() {
+			let capture = |capture: MappedCall| mapped.nodes_for_capture_index(capture as _).next();
+			let of = capture(MappedCall::Iter).and_then(|iter| iter.parent()?.parent());
+			if of == Some(lambda) {
+				return self.type_of(capture(MappedCall::Callee)?, scope, contents);
+			}
+		}
+		None
+	}
+	/// Binds the parameters of a function or lambda within another, which hide the names around
+	/// it, to their defaults.
+	fn bind_parameters(&self, function: Node, scope: &mut Scope, contents: &str) {
+		let Some(parameters) = function.child_by_field_name("parameters") else {
+			return;
+		};
+		// all of them first: `lambda rec=rec: ..` takes the one around it
+		let defaults = (parameters.named_children(&mut parameters.walk()))
+			.filter_map(|parameter| {
+				let name = match parameter.kind() {
+					"identifier" => parameter,
+					_ => (parameter.child_by_field_name("name")).or_else(|| parameter.python_nth_named_child::<0>())?,
+				};
+				let default = parameter.child_by_field_name("value");
+				Some((name, default.and_then(|default| self.type_of(default, scope, contents))))
+			})
+			.collect::<Vec<_>>();
+		for (name, default) in defaults {
+			self.bind(name, default, scope, contents);
+		}
 	}
 	fn wrap_in_container<F: FnOnce(Type) -> Type>(type_: Type, producer: F) -> Type {
 		match type_ {
@@ -1574,6 +1618,14 @@ impl Index {
 	}
 	#[instrument(level = "trace", skip_all, fields(attr=attr), ret)]
 	pub fn type_of_attribute(&self, type_: &Type, attr: &str, scope: &Scope) -> Option<Type> {
+		if let Type::Union(types) = type_ {
+			let types = (types.iter().map(|&tid| _TR!(tid)))
+				.filter(|type_| is_record_or_unknown(type_))
+				.map(|type_| _T!(self.type_of_attribute(type_, attr, scope).unwrap_or(Type::Value)))
+				.collect::<Vec<_>>();
+			let type_ = _TR!(type_cache().union(types)?);
+			return (*type_ != Type::Value).then(|| type_.clone());
+		}
 		let model = self.try_resolve_model(type_, scope)?;
 		let model_entry = self.models.populate_properties(model, &[])?;
 		if let Some(attr_key) = _G(attr)
@@ -1625,6 +1677,24 @@ impl Index {
 			entry.prop_kind(attr).map(|_| ())
 		})()
 		.is_some()
+	}
+	/// The model of `type_`, if it can be of no other: what `try_resolve_model` takes the first of
+	/// may be one of several, or not known in one case.
+	pub fn sure_model(&self, type_: &Type, scope: &Scope) -> Option<ModelName> {
+		let Type::Union(types) = type_ else {
+			return self.try_resolve_model(type_, scope);
+		};
+		let mut sure = None;
+		for type_ in types.iter().map(|&tid| _TR!(tid)) {
+			if is_record_or_unknown(type_) {
+				let model = self.sure_model(type_, scope)?;
+				if sure.is_some_and(|sure| sure != model) {
+					return None;
+				}
+				sure = Some(model);
+			}
+		}
+		sure
 	}
 	/// Call this method if it's unclear whether `type_` is a [`Type::Model`] and you just want the model's name.
 	pub fn try_resolve_model(&self, type_: &Type, scope: &Scope) -> Option<ModelName> {
@@ -1988,7 +2058,7 @@ impl Index {
 			if !node.is_named() {
 				continue;
 			}
-			if let Some(&end) = scope_ends.last()
+			while let Some(&end) = scope_ends.last()
 				&& node.start_byte() > end
 			{
 				scope.exit();
@@ -2269,28 +2339,41 @@ impl Index {
 	}
 
 	/// `pattern` is `(identifier | pattern_list | tuple_pattern)`, the `a, b` in `for a, b in ...`.
-	fn destructure_into_patternlist_like(&self, pattern: Node, tid: TypeId, scope: &mut Scope, contents: &str) {
-		if pattern.kind() == "identifier" {
-			let name = &contents[pattern.byte_range()];
-			scope.insert(name.to_string(), _TR!(tid).clone());
-		} else if matches!(pattern.kind(), "pattern_list" | "tuple_pattern") {
-			if let Type::Tuple(inner) = _TR!(tid) {
-				let mut inner = inner.iter();
-				for child in pattern.named_children(&mut pattern.walk()) {
-					if matches!(child.kind(), "identifier" | "tuple_pattern")
-						&& let Some(type_) = inner.next()
-					{
-						self.destructure_into_patternlist_like(child, *type_, scope, contents);
-					}
-				}
-			} else if let Some(inner) = self.type_of_iterable(tid) {
-				// spread this type to all params
-				for child in pattern.named_children(&mut pattern.walk()) {
-					if matches!(child.kind(), "identifier" | "tuple_pattern") {
-						self.destructure_into_patternlist_like(child, inner, scope, contents);
-					}
+	/// Binds the names in `pattern`, the target of an assignment or a loop, to a value of type
+	/// `tid`. If that is not known, neither is what they are from here on.
+	fn bind(&self, pattern: Node, tid: Option<TypeId>, scope: &mut Scope, contents: &str) {
+		match pattern.kind() {
+			"identifier" => {
+				let name = &contents[pattern.byte_range()];
+				// `env = api.Environment(..)`: known by their names
+				if tid.is_some() || !matches!(name, "env" | "request") {
+					scope.insert(name.to_string(), tid.map_or(Type::Value, |tid| _TR!(tid).clone()));
 				}
 			}
+			"list_splat_pattern" => {
+				if let Some(rest) = pattern.python_nth_named_child::<0>() {
+					self.bind(rest, None, scope, contents);
+				}
+			}
+			"pattern_list" | "tuple_pattern" | "list_pattern" => {
+				let mut each = match tid.map(|tid| _TR!(tid)) {
+					Some(Type::Tuple(types)) => Ok(types.iter()),
+					_ => Err(tid.and_then(|tid| self.type_of_iterable(tid))),
+				};
+				for child in pattern.named_children(&mut pattern.walk()) {
+					let tid = match &mut each {
+						Ok(types) => types.next().copied(),
+						// the same type for all of them
+						Err(tid) => *tid,
+					};
+					if child.kind() == "list_splat_pattern" {
+						each = Err(None);
+					}
+					self.bind(child, tid, scope, contents);
+				}
+			}
+			// an attribute, an item
+			_ => {}
 		}
 	}
 	fn parse_method_docstring<'out>(fn_scope: Node, contents: &'out str) -> Option<&'out str> {
@@ -2440,6 +2523,61 @@ pub fn function_parameters(function: Node<'_>, contents: &str) -> Option<Box<[Fu
 			})
 			.collect(),
 	)
+}
+
+/// Whether an attribute may be read of a `type_` as of a record: not of a string, nor of `None`.
+fn is_record_or_unknown(type_: &Type) -> bool {
+	!matches!(
+		type_,
+		Type::None
+			| Type::PyBuiltin(_)
+			| Type::Dict(..)
+			| Type::DictBag(_)
+			| Type::List(_)
+			| Type::Tuple(_)
+			| Type::Iterable(_)
+	)
+}
+
+/// Whether `function` is in another one, not only in a class there.
+fn is_nested_function(function: Node<'_>) -> bool {
+	let mut outer = function.parent();
+	while let Some(node) = outer {
+		match node.kind() {
+			"function_definition" => return true,
+			"class_definition" => return false,
+			_ => outer = node.parent(),
+		}
+	}
+	false
+}
+
+/// If `block` may or may not have run before the code at `offset`: whether that code cannot come
+/// after it. It is then in another branch, or this one ends in a `return`.
+fn branch_before(block: Node<'_>, offset: usize) -> Option<bool> {
+	let clause = block.parent()?;
+	let statement = match clause.kind() {
+		"if_statement" | "while_statement" | "for_statement" => clause,
+		"elif_clause" | "else_clause" | "except_clause" | "except_group_clause" => clause.parent()?,
+		// (match_statement (block (case_clause (block))))
+		"case_clause" => clause.parent()?.parent()?,
+		_ => return None,
+	};
+	if block.byte_range().contains_end(offset) {
+		return None;
+	}
+	let other_branch =
+		matches!(statement.kind(), "if_statement" | "match_statement") && statement.byte_range().contains_end(offset);
+	let last = (block.named_children(&mut block.walk()))
+		.filter(|statement| statement.kind() != "comment")
+		.last();
+	let left = last.is_some_and(|last| {
+		matches!(
+			last.kind(),
+			"return_statement" | "raise_statement" | "continue_statement" | "break_statement"
+		)
+	});
+	Some(other_branch || left)
 }
 
 /// The function around `offset` that is in no other and in no class: a hook, the `migrate` of a

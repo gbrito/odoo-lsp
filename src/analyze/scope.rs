@@ -2,7 +2,7 @@ use std::{borrow::Borrow, collections::HashMap, fmt::Debug, iter::FusedIterator,
 
 use tracing::instrument;
 
-use super::Type;
+use super::{ListElement, Type, type_cache};
 use crate::ImStr;
 use crate::prelude::PathSymbol;
 
@@ -31,6 +31,8 @@ pub struct Scope {
 	pub imports: Option<Arc<ImportMap>>,
 	/// The method the scope is of, if its class is no model.
 	pub(super) own_method: Option<Arc<OwnMethod>>,
+	/// Whether what is bound here may hold after it: in a branch or a loop, unlike a function.
+	branch: bool,
 }
 
 /// A method and its class, both by their bytes in the file.
@@ -85,9 +87,22 @@ impl Scope {
 		self.own_method = parent.own_method.clone();
 		self.imports = parent.imports.clone();
 	}
+	/// Enters code that may or may not have run before what comes after it.
+	pub fn enter_branch(&mut self) {
+		self.enter(true);
+		self.branch = true;
+	}
 	pub fn exit(&mut self) {
-		if let Some(parent) = self.parent.take() {
-			*self = *parent;
+		let Some(parent) = self.parent.take() else { return };
+		let inner = core::mem::replace(self, *parent);
+		if inner.branch {
+			for (name, after) in inner.variables {
+				let type_ = match self.get(&*name) {
+					Some(before) => either(before.clone(), after),
+					None => after,
+				};
+				self.insert(name, type_);
+			}
 		}
 	}
 	/// Iterates over the current scope and its parents.
@@ -103,6 +118,22 @@ impl Scope {
 	pub fn get_import(&self, name: &str) -> Option<&ImportInfo> {
 		self.imports.as_ref()?.get(name)
 	}
+}
+
+/// What a name is that was `before`, and is `after` if a branch has run. Both, unless one of them
+/// says nothing of the records it can be: `partner = None`, `lines = []`.
+fn either(before: Type, after: Type) -> Type {
+	let is_nothing = |type_: &Type| matches!(type_, Type::None | Type::PyBuiltin(_) | Type::List(ListElement::Vacant));
+	let is_dict = |type_: &Type| matches!(type_, Type::Dict(..) | Type::DictBag(..));
+	if before == after || is_nothing(&after) && !is_nothing(&before) {
+		return before;
+	}
+	if is_nothing(&before) || is_dict(&after) && (is_dict(&before) || before == Type::Value) {
+		return after;
+	}
+	let cache = type_cache();
+	(cache.union([before, after].map(|type_| cache.get_or_intern(type_))))
+		.map_or(Type::Value, |tid| cache.resolve(tid).clone())
 }
 
 struct Iter<'a> {

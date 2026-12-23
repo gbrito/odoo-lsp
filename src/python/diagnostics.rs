@@ -560,7 +560,7 @@ impl Backend {
 			};
 			let lhs_t = type_cache().resolve(lhs_t);
 
-			let Some(model_name) = (self.index).try_resolve_model(lhs_t, scope) else {
+			let Some(model_name) = (self.index).sure_model(lhs_t, scope) else {
 				return ControlFlow::Continue(entered);
 			};
 
