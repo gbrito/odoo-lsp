@@ -464,7 +464,8 @@ async fn uses(server: &mut async_lsp::ServerSocket, root: &Path, uri: &Url, posi
 		.request::<UsesRequest>(serde_json::json!({
 			"textDocument": {"uri": uri},
 			"position": position,
-			"first": [Url::from_file_path(root.join("client")).unwrap()],
+			// a link to the `client` of the fixture
+			"first": [Url::from_file_path(root.join("linked")).unwrap()],
 		}))
 		.await
 		.expect("uses failed")

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tower_lsp_server::ls_types::{Location, TextDocumentPositionParams};
+use tower_lsp_server::ls_types::{Location, ReferenceContext, ReferenceParams, TextDocumentPositionParams};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -21,6 +21,7 @@ use crate::index::ModuleName;
 use crate::model::ModelName;
 use crate::prelude::*;
 use crate::python::references::{Belongs, PropertyUse, Search, defines, names_in, sort_locations};
+use crate::utils::strict_canonicalize;
 
 /// How long the files are read for if the client does not say.
 const DEFAULT_BUDGET: Duration = Duration::from_secs(20);
@@ -97,10 +98,12 @@ impl Backend {
 	pub async fn uses(&self, params: UsesParams) -> tower_lsp_server::jsonrpc::Result<Option<Uses>> {
 		self.root_setup.wait(loc!()).await;
 		let until = Instant::now() + params.budget.map_or(DEFAULT_BUDGET, Duration::from_millis);
-		let uri = params.at.text_document.uri;
+		let at = params.at;
+		let uri = at.text_document.uri.clone();
 		let file = some!(uri.to_file_path()).into_owned();
 		let first = (params.first.iter())
-			.filter_map(|uri| Some(uri.to_file_path()?.into_owned()))
+			// as the roots are
+			.filter_map(|uri| strict_canonicalize(uri.to_file_path()?).ok())
 			.collect::<Vec<_>>();
 		if let Some(module) = self.index.find_module_of(&file) {
 			self.load_dependents_in(module, &first).await;
@@ -116,8 +119,19 @@ impl Backend {
 			return Ok(None);
 		};
 		let symbol = match file.extension().and_then(|ext| ext.to_str()) {
-			Some("py") => self.python_symbol_at(&uri, params.at.position, rope.slice(..)),
-			Some("xml") => self.xml_symbol_at(&uri, params.at.position, rope.slice(..)),
+			Some("py") => self.python_symbol_at(&uri, at.position, rope.slice(..)),
+			Some("xml") => self.xml_symbol_at(&uri, at.position, rope.slice(..)),
+			Some("js") => located(self.js_references(
+				ReferenceParams {
+					text_document_position: at,
+					work_done_progress_params: Default::default(),
+					partial_result_params: Default::default(),
+					context: ReferenceContext {
+						include_declaration: true,
+					},
+				},
+				rope.slice(..),
+			)),
 			_ => return Ok(None),
 		};
 		let symbol = match symbol {
