@@ -598,8 +598,9 @@ impl Backend {
 			}
 			RefKind::PyExpr(offset) => {
 				let expression = refs.expression.as_ref()?;
-				let path = expression_path(value, *offset, expression)?;
+				let (user, path) = expression_path(value, *offset, expression)?;
 				let model = match &expression.model {
+					_ if user => ImStr::from("res.users"),
 					Some(model) => model.clone(),
 					None => self.xml_model_filter(refs, current_module)?.into_iter().next()?,
 				};
@@ -2004,16 +2005,16 @@ impl Index {
 									.collect(),
 							));
 						}
-						"name" if matches!(value.as_str(), "model" | "res_model") => {
+						"name" if !arch_mode && matches!(value.as_str(), "model" | "res_model") => {
 							// contents should be a model string like res.partner
 							// `res_model` is on ir.actions.act_window
 							expect_model_string = true;
 						}
-						"name" if value.as_str() == "report_name" => {
+						"name" if !arch_mode && value.as_str() == "report_name" => {
 							// string reference to a template (ir.ui.view)
 							expect_template_string = true;
 						}
-						"name" if value.as_str() == "tag" => {
+						"name" if !arch_mode && value.as_str() == "tag" => {
 							// ir.actions tag for a client action (on the `actions` registry)
 							expect_action_tag = true;
 						}
@@ -2833,7 +2834,7 @@ fn xpath_name_at(expr: &str, offset: usize) -> (Vec<(usize, &str)>, Option<(usiz
 	let Some(node) = test.strip_suffix("@name").and_then(|test| test.strip_suffix('[')) else {
 		return none;
 	};
-	if !quoted || start == end || !node.ends_with("field") {
+	if !quoted || start == end || !(node.ends_with("field") || node.ends_with("button")) {
 		return none;
 	}
 	let before = (xpath_fields(expr).into_iter())
@@ -2961,9 +2962,9 @@ impl AttrPair<'_> {
 	}
 }
 
-/// The dotted path, from the model `expression` is evaluated on, of the field named at `offset` of
-/// its text `code`.
-fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option<String> {
+/// The dotted path of the field named at `offset` of `code`, the text of `expression`, from the
+/// model it is evaluated on, or from the user in a record rule when the first value is set.
+fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option<(bool, String)> {
 	let is_name = |c: char| c.is_alphanumeric() || c == '_';
 	let ast = python_parser().parse(code, None)?;
 	let mut node = ast.root_node().descendant_for_byte_range(offset, offset)?;
@@ -2985,6 +2986,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 			match object {
 				"record" if expression.attribute.starts_with("t-") => {}
 				"parent" => _ = path.pop()?,
+				"user" if expression.attribute == "domain_force" => return Some((true, name.to_string())),
 				_ => return None,
 			}
 		} else if expression.attribute.starts_with("t-") || expression.model.is_some() || node.kind() != "identifier" {
@@ -2997,7 +2999,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 			return None;
 		}
 		path.push(name);
-		return Some(path.join("."));
+		return Some((false, path.join(".")));
 	}
 
 	let parent = node.parent()?;
@@ -3016,7 +3018,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 			}
 			holds(&mut path);
 			path.push(field);
-			return Some(path.join("."));
+			return Some((false, path.join(".")));
 		}
 		let pair = if parent.kind() == "pair" { parent } else { parent.parent()? };
 		let key = pair.child_by_field_name("key")?;
@@ -3025,7 +3027,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 		}
 		holds(&mut path);
 		path.extend(named.iter().map(|(_, name)| name));
-		return Some(path.join("."));
+		return Some((false, path.join(".")));
 	}
 
 	// [('x', '=', 1), ('y_ids', 'any', [('z', '=', 2)])]
@@ -3052,7 +3054,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 	}
 	path.extend(around.into_iter().rev());
 	path.extend(named.iter().map(|(_, name)| name));
-	(!named.is_empty()).then(|| path.join("."))
+	(!named.is_empty()).then(|| (false, path.join(".")))
 }
 
 /// The byte ranges of the `<record>` elements of an XML file.

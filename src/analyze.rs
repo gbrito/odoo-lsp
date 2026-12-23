@@ -3,6 +3,7 @@
 
 use core::borrow::Borrow;
 use std::{
+	cell::RefCell,
 	fmt::{Debug, Write},
 	ops::ControlFlow,
 	sync::{Arc, OnceLock, atomic::Ordering},
@@ -53,6 +54,40 @@ macro_rules! _TR {
 	($expr:expr) => {
 		$crate::analyze::type_cache().resolve($expr)
 	};
+}
+
+/// A method or function whose return type is worked out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Callable {
+	Method(Spur, Symbol<Method>),
+	Function(PathSymbol, Symbol<crate::model::Function>),
+}
+
+thread_local! {
+	static EVALUATING: RefCell<Vec<Callable>> = const { RefCell::new(vec![]) };
+}
+
+/// Held while the current thread works out the return type of a [`Callable`], which stops at one
+/// that calls itself. Threads do not see one another's: were a callable another thread is busy
+/// with taken for one that calls itself, answers would depend on which came first.
+struct Evaluating;
+
+impl Evaluating {
+	fn enter(callable: Callable) -> Option<Self> {
+		EVALUATING.with_borrow_mut(|evaluating| {
+			if evaluating.contains(&callable) {
+				return None;
+			}
+			evaluating.push(callable);
+			Some(Self)
+		})
+	}
+}
+
+impl Drop for Evaluating {
+	fn drop(&mut self) {
+		EVALUATING.with_borrow_mut(|evaluating| _ = evaluating.pop());
+	}
 }
 
 pub static FORM_METHODS: phf::Set<&str> = phf::phf_set!("new", "edit", "save");
@@ -1954,22 +1989,7 @@ impl Index {
 		let mut model_entry = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))?;
 		let method_obj = model_entry.methods.as_mut()?.get_mut(&method)?;
 
-		if method_obj
-			.pending_eval
-			.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-			.is_err()
-		{
-			return None;
-		}
-
-		defer! {
-			if let Some(model_entry) = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))
-				&& let Some(methods) = model_entry.methods.as_ref()
-				&& let Some(method) = methods.get(&method)
-			{
-				method.pending_eval.store(false, Ordering::Relaxed);
-			}
-		}
+		let _evaluating = Evaluating::enter(Callable::Method(model, method))?;
 
 		let (argnames, mut scope) = parameters.unwrap_or_default();
 		let cache_key = argnames
@@ -1981,10 +2001,7 @@ impl Index {
 			return Some(tid);
 		}
 
-		// Drop `model_entry` before the `?` may early-return: locals drop in reverse
-		// declaration order, so an early return here would otherwise run the `defer!`
-		// (which re-locks `self.models.get_mut(&model)`) while `model_entry` is still
-		// held — a reentrant same-key deadlock.
+		// `model_entry` must be gone before the types below are resolved: that locks models too.
 		let location = method_obj.locations.first().cloned();
 		drop(model_entry);
 		let location = location?;
@@ -2080,11 +2097,6 @@ impl Index {
 
 		let mut model = self.models.try_get_mut(&model).expect(format_loc!("deadlock"))?;
 		let method = model.methods.as_mut()?.get_mut(&method)?;
-		// Methods inherited from a common ancestor (e.g. `BaseModel`) share one `Arc`, and
-		// `make_mut` below swaps this model's entry for a private clone. The deferred reset
-		// would then only reach the clone, leaving the shared original pending forever and
-		// every other inheriting model unable to evaluate it.
-		method.pending_eval.store(false, Ordering::Relaxed);
 		let method = Arc::make_mut(method);
 
 		let docstring = Self::parse_method_docstring(fn_scope, &contents)
@@ -2109,25 +2121,10 @@ impl Index {
 		let funcs = self.functions.get(&path)?;
 		let func_obj = funcs.get(&func)?;
 
-		if func_obj
-			.pending_eval
-			.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-			.is_err()
-		{
-			return None;
-		}
+		let _evaluating = Evaluating::enter(Callable::Function(path, func))?;
 
 		let location = func_obj.location.clone();
-		let func_path = path;
 		drop(funcs);
-
-		defer! {
-			if let Some(funcs) = self.functions.get(&func_path)
-				&& let Some(func_obj) = funcs.get(&func)
-			{
-				func_obj.pending_eval.store(false, Ordering::Relaxed);
-			}
-		}
 
 		// Check cache first
 		let empty_key: Vec<TypeId> = vec![];
@@ -2274,7 +2271,6 @@ impl Index {
 		{
 			let func_obj = Arc::make_mut(func_arc);
 			func_obj.eval_cache.insert(empty_key, tid);
-			func_obj.pending_eval.store(false, Ordering::Release);
 		}
 
 		result

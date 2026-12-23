@@ -179,7 +179,6 @@ pub struct Method {
 	pub locations: Vec<TrackedMinLoc>,
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
-	pub pending_eval: AtomicBool,
 	pub eval_cache: EvalCache,
 }
 
@@ -189,7 +188,6 @@ impl Clone for Method {
 			locations: self.locations.clone(),
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
-			pending_eval: AtomicBool::new(false),
 			eval_cache: EvalCache::default(),
 		}
 	}
@@ -201,7 +199,6 @@ pub struct Function {
 	pub location: TrackedMinLoc,
 	pub docstring: Option<ImStr>,
 	pub arguments: Option<Box<[FunctionParam]>>,
-	pub pending_eval: AtomicBool,
 	pub eval_cache: EvalCache,
 }
 
@@ -211,7 +208,6 @@ impl Function {
 			location: location.into(),
 			docstring: None,
 			arguments: None,
-			pending_eval: AtomicBool::new(false),
 			eval_cache: EvalCache::default(),
 		}
 	}
@@ -223,7 +219,6 @@ impl Clone for Function {
 			location: self.location.clone(),
 			docstring: self.docstring.clone(),
 			arguments: self.arguments.clone(),
-			pending_eval: AtomicBool::new(false),
 			eval_cache: EvalCache::default(),
 		}
 	}

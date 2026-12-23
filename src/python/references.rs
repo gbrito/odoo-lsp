@@ -4,7 +4,7 @@
 //! the symbol, skips files that do not mention it, and only parses (and for Python, type-checks)
 //! the rest.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
@@ -267,17 +267,30 @@ impl Backend {
 		owners
 	}
 
-	/// `model`, the models it inherits from and the models inheriting from it: a field or method
-	/// of one can be reached through any of them.
+	/// `model`, the models it inherits from and the models inheriting from it, directly or not: a
+	/// field or method of one can be reached through any of them.
 	fn model_family(&self, model: ModelName) -> HashSet<ModelName> {
-		let mut family = HashSet::from([model]);
-		if let Some(entry) = self.index.models.get(&model) {
-			family.extend(entry.ancestors.iter().copied());
-		}
-		for entry in self.index.models.iter() {
-			if entry.ancestors.contains(&model) {
-				family.insert(*entry.key());
+		let parents = (self.index.models.iter())
+			.map(|entry| (*entry.key(), entry.ancestors.clone()))
+			.collect::<HashMap<_, _>>();
+		let mut children = HashMap::<ModelName, Vec<ModelName>>::new();
+		for (&child, ancestors) in &parents {
+			for &ancestor in ancestors {
+				children.entry(ancestor).or_default().push(child);
 			}
+		}
+		let mut family = HashSet::from([model]);
+		for relatives in [&parents, &children] {
+			let mut seen = HashSet::from([model]);
+			let mut queue = vec![model];
+			while let Some(current) = queue.pop() {
+				for &relative in relatives.get(&current).into_iter().flatten() {
+					if seen.insert(relative) {
+						queue.push(relative);
+					}
+				}
+			}
+			family.extend(seen);
 		}
 		family
 	}
