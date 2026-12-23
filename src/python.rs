@@ -474,39 +474,19 @@ impl Backend {
 	}
 	pub async fn did_save_python(&self, uri: Uri, root: Spur) -> anyhow::Result<()> {
 		let path = uri_to_path(&uri)?;
-		let zone;
-		_ = {
-			let mut document = self
-				.documents
-				.try_get_mut(uri.path().as_str())
-				.expect(format_loc!("deadlock"))
-				.ok_or_else(|| errloc!("(did_save) did not build document"))?;
-			zone = document.damage_zone.take();
-			let rope = document.rope.clone();
-			let text = Cow::from(&document.rope).into_owned();
-			self.update_models(Text::Full(text), &path, root, rope)
-		}
-		.inspect_err(|err| warn!("{err:?}"));
-		if zone.is_some() {
-			debug!("diagnostics");
-			{
-				let mut document = self
-					.documents
-					.try_get_mut(uri.path().as_str())
-					.expect(format_loc!("deadlock"))
-					.expect(format_loc!("(did_save) did not build document"));
-				let rope = document.rope.clone();
-				let file_path = uri_to_path(&uri)?;
-				self.diagnose_python(
-					file_path.to_str().unwrap(),
-					rope.slice(..),
-					zone,
-					&mut document.diagnostics_cache,
-				);
-				let diags = document.diagnostics_cache.clone();
-				self.client.publish_diagnostics(uri, diags, None)
-			}
-			.await;
+		let (rope, damaged) = {
+			let document = ok!(
+				self.documents.get_blocking(uri.path().as_str(), loc!()).await,
+				"(did_save) did not build document"
+			);
+			(document.rope.clone(), document.damage_zone.is_some())
+		};
+		_ = self
+			.update_models(Text::Full(String::from(&rope)), &path, root, rope)
+			.inspect_err(|err| warn!("{err:?}"));
+		self.index.forget_class_types();
+		if damaged && let Some(diagnostics) = self.diagnose_python_document(uri.path().as_str(), &path).await {
+			self.client.publish_diagnostics(uri, diagnostics, None).await;
 		}
 
 		Ok(())

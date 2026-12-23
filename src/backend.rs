@@ -55,6 +55,8 @@ pub struct BackendInner {
 	/// Taken while diagnostics are pushed, see [`push_diagnostics`](Backend::push_diagnostics).
 	#[default(_code = "tokio::sync::Semaphore::new(1)")]
 	pub diagnostics_turn: tokio::sync::Semaphore,
+	/// What the client said of its documents that is still being handled.
+	pub changes: Arc<crate::utils::Changes>,
 	pub capabilities: Capabilities,
 	pub project_config: BackendConfig,
 }
@@ -498,10 +500,9 @@ impl Backend {
 		{
 			let blocker;
 			{
-				let mut document = self
-					.documents
-					.try_get_mut(params.uri.path().as_str())
-					.expect(format_loc!("deadlock"))
+				let mut document = (self.documents)
+					.get_mut_blocking(params.uri.path().as_str(), loc!())
+					.await
 					.expect(format_loc!("(on_change) did not build document"));
 				blocker = document.setup.clone();
 				match &params.text {
@@ -534,13 +535,14 @@ impl Backend {
 		let slice = rope.slice(..);
 		match (split_uri, params.language) {
 			(Some((_, "py")), _) | (_, Some(Language::Python)) => {
-				let mut document = self
-					.documents
-					.try_get_mut(params.uri.path().as_str())
-					.expect(format_loc!("deadlock"))
-					.expect(format_loc!("(on_change) did not build document"));
+				// the document is not held while parsing, for those that share its shard
 				self.on_change_python(&params.text, &params.uri, slice, params.old_rope)?;
-				document.damage_zone = params.text.damage_zone(slice, document.damage_zone.take());
+				if let Some(mut document) = (self.documents)
+					.get_mut_blocking(params.uri.path().as_str(), loc!())
+					.await
+				{
+					document.damage_zone = params.text.damage_zone(slice, document.damage_zone.take());
+				}
 			}
 			(Some((_, "xml")), _) | (_, Some(Language::Xml)) => {
 				self.update_xml(root, &params.text, &params.uri, slice, false)?;
@@ -640,13 +642,18 @@ impl Backend {
 		old_rope: Option<Rope>,
 		mut parser: Parser,
 	) -> anyhow::Result<()> {
-		let ast = self
-			.ast_map
-			.try_get_mut(uri.path().as_str())
-			.expect(format_loc!("deadlock"));
-		let ast = match (text, ast) {
-			(Text::Full(full), _) => parser.parse(full, None),
-			(Text::Delta(delta), Some(mut ast)) => {
+		let file_path = uri_to_path(uri)?;
+		let key = file_path
+			.to_str()
+			.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?;
+		let ast = match text {
+			Text::Full(full) => parser.parse(full, None),
+			Text::Delta(delta) => {
+				// a copy: parsing takes long enough for others to need the shard it is in
+				let ast = ride_out_contention(|| self.ast_map.try_get(key))
+					.expect(format_loc!("deadlock"))
+					.map(|ast| ast.clone());
+				let mut ast = ok!(ast, "(update_ast) got delta but no ast");
 				let old_rope = ok!(old_rope, "delta requires old rope");
 				let old_rope = old_rope.slice(..);
 				for change in delta {
@@ -685,17 +692,9 @@ impl Backend {
 				let slice = Cow::from(rope.slice(..));
 				parser.parse(slice.as_bytes(), Some(&ast))
 			}
-			(Text::Delta(_), None) => Err(errloc!("(update_ast) got delta but no ast"))?,
 		};
 		let ast = ok!(ast, "No AST was parsed");
-		let file_path = uri_to_path(uri)?;
-		self.ast_map.insert(
-			file_path
-				.to_str()
-				.ok_or_else(|| errloc!("non-utf8 path: {:?}", file_path))?
-				.to_string(),
-			ast,
-		);
+		self.ast_map.insert(key.to_string(), ast);
 		Ok(())
 	}
 	pub fn model_references(&self, path: &Path, model: &ModelName) -> anyhow::Result<Option<Vec<Location>>> {

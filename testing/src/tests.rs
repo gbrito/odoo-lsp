@@ -506,6 +506,10 @@ fn marked(root: &Path, prefix: &str) -> HashMap<&'static str, Vec<String>> {
 	while let Some(folder) = folders.pop() {
 		for entry in std::fs::read_dir(folder).unwrap() {
 			let path = entry.unwrap().path();
+			// `linked` leads out of `client`, `again` back into it
+			if path.file_name().is_some_and(|name| name == "again") {
+				continue;
+			}
 			if path.is_dir() {
 				folders.push(path);
 				continue;
@@ -513,6 +517,7 @@ fn marked(root: &Path, prefix: &str) -> HashMap<&'static str, Vec<String>> {
 			let name = path.strip_prefix(root).unwrap().display().to_string();
 			for (line, text) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
 				let Some((_, marks)) = (text.rsplit_once(" # "))
+					.or_else(|| text.rsplit_once(" -- "))
 					.or_else(|| text.rsplit_once("<!-- "))
 					.or_else(|| text.rsplit_once(" // "))
 				else {
@@ -603,11 +608,17 @@ async fn uses_tell_every_place_apart() {
 			"client/app/models/carrier.py:21",
 			"client/app/models/carrier.py:23",
 			"client/app/models/carrier.py:5",
+			"client/app/models/names.py:22",
+			"client/app/models/names.py:33",
+			"client/app/models/names.py:36",
+			"client/app/models/names.py:50",
+			"client/app/models/names.py:6",
+			"client/app/models/names.py:61",
 			"client/app/models/parcel.py:5",
 			"client/app/tests/common.py:14",
 			"client/app/tests/common.py:8",
 			"client/app/views/carrier_views.xml:3",
-			"client/app/views/carrier_views.xml:36",
+			"client/app/views/carrier_views.xml:50",
 			"client/app/views/parcel_views.xml:29",
 			"client/app/views/parcel_views.xml:3",
 			"client/far/soft.py:2",
@@ -617,8 +628,8 @@ async fn uses_tell_every_place_apart() {
 		]
 	);
 	// its table
-	assert_eq!(
-		lines_of(&root, &answer, "possible"),
+	let mut tables = marked(&root, "table:").remove("possible").unwrap();
+	tables.extend(
 		[
 			"client/app/migrations/17.0.1.0/post.py:2",
 			"client/app/models/carrier.py:11",
@@ -626,7 +637,12 @@ async fn uses_tell_every_place_apart() {
 			"client/app/models/parcel.py:23",
 			"client/far/soft.py:7",
 		]
+		.map(String::from),
 	);
+	tables.sort();
+	assert_eq!(lines_of(&root, &answer, "possible"), tables);
+	// _("Moved the table x_parcel")
+	assert_eq!(answer["words"], 1);
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
@@ -652,8 +668,9 @@ async fn uses_of_a_name_that_is_a_word() {
 	(expected.get_mut("elsewhere").unwrap()).push("client/app/data/x.insured.csv:1".to_string());
 	let answer = uses(&mut server, &root, &uri, position_of(&parcel, "carrier")).await;
 	assert_as_marked(&root, &answer, expected);
-	// "the carrier of a parcel", <p>Ask the carrier first</p> and the row of an export
-	assert_eq!(answer["words"], 3);
+	// "the carrier of a parcel", _("ask the carrier"), <p>Ask the carrier first</p>, the string and
+	// help of a field and the row of an export
+	assert_eq!(answer["words"], 6);
 
 	// a button in the lines of a parcel calls a method of the lines
 	let mut cancel = position_of(&parcel, "def cancel");
@@ -670,6 +687,89 @@ async fn uses_of_a_name_that_is_a_word() {
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
+}
+
+/// An agent changes many files and asks once: the answer is on what they say now, also of a file
+/// that was not open, whose definitions have moved since it was indexed.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn uses_are_of_the_files_as_they_are_now() {
+	const FILES: usize = 40;
+	let root = std::env::temp_dir().join(format!("odoo-lsp-test-uses-{}", std::process::id()));
+	_ = std::fs::remove_dir_all(&root);
+	std::fs::create_dir_all(root.join("client/foo")).unwrap();
+	std::fs::write(root.join("client/foo/__manifest__.py"), r#"{"name": "foo"}"#).unwrap();
+	let model = root.join("client/foo/model.py");
+	let text = "class Foo(Model):\n    _name = \"foo\"\n\n    weight = fields.Float()\n\n    def close(self):\n        return True\n";
+	std::fs::write(&model, text).unwrap();
+	let file = |n: usize| root.join(format!("client/foo/more_{n}.py"));
+	let more = |n: usize, body: &str| {
+		format!("class Foo{n}(Model):\n    _inherit = \"foo\"\n\n    def more_{n}(self):\n{body}")
+	};
+	for n in 0..FILES {
+		std::fs::write(file(n), more(n, "        return 1\n")).unwrap();
+	}
+
+	let mut server = start_server(&root).await;
+	let uri = open(&mut server, &model);
+	for n in 0..FILES {
+		open(&mut server, &file(n));
+	}
+	for round in 0..5 {
+		let body = "        x = 1\n".repeat(200 + round) + "        return self.weight\n";
+		for n in 0..FILES {
+			_ = server.did_change(DidChangeTextDocumentParams {
+				text_document: VersionedTextDocumentIdentifier {
+					uri: Url::from_file_path(file(n)).unwrap(),
+					version: round as i32 + 2,
+				},
+				content_changes: vec![TextDocumentContentChangeEvent {
+					range: None,
+					range_length: None,
+					text: more(n, &body),
+				}],
+			});
+		}
+		let answer = uses(&mut server, &root, &uri, position_of(&model, "weight")).await;
+		let lines = lines_of(&root, &answer, "uses");
+		assert_eq!(lines.len(), FILES, "round {round}: {lines:?}");
+		assert!(
+			lines.iter().all(|line| line.ends_with(&format!(":{}", 205 + round))),
+			"{lines:?}"
+		);
+	}
+
+	// not said to the server, whose index has `close` where it is called now
+	let moved = text.replace(
+		"    def close",
+		"    def finish(self):\n        return self.close()\n\n    def close",
+	);
+	_ = server.did_close(DidCloseTextDocumentParams {
+		text_document: TextDocumentIdentifier { uri },
+	});
+	std::fs::write(
+		&model,
+		moved.replace("def finish(self):\n        return", "def finish(self): return"),
+	)
+	.unwrap();
+	let asking = root.join("client/foo/asking.py");
+	std::fs::write(
+		&asking,
+		"class Asking(Model):\n    _inherit = \"foo\"\n\n    def ask(self):\n        self.close()\n",
+	)
+	.unwrap();
+	let uri = open(&mut server, &asking);
+	let answer = uses(&mut server, &root, &uri, position_of(&asking, "close")).await;
+	assert_eq!(lines_of(&root, &answer, "definitions"), ["client/foo/model.py:8"]);
+	assert_eq!(
+		lines_of(&root, &answer, "uses"),
+		["client/foo/asking.py:5", "client/foo/model.py:6"]
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+	_ = std::fs::remove_dir_all(&root);
 }
 
 /// Without any time, nothing is read, and that is said.

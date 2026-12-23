@@ -21,6 +21,13 @@
             <xpath expr="//list/field[@name='carrier']" position="after"> <!-- carrier:possible -->
                 <field name="carrier"/> <!-- carrier:possible -->
             </xpath>
+            <xpath expr="//button[@name='7']" position="attributes">
+                <attribute name="context">{'group_by': 'carrier'}</attribute> <!-- carrier:possible -->
+            </xpath>
+            <button name="7" position="attributes">
+                <attribute name="context">{'group_by': 'carrier'}</attribute> <!-- carrier:possible -->
+                <attribute name="invisible">not carrier</attribute> <!-- carrier:use -->
+            </button>
             <xpath expr="//field[@name='line_ids']/list/field[@name='carrier']" position="after"> <!-- carrier:elsewhere -->
                 <field name="carrier"/> <!-- carrier:elsewhere -->
             </xpath>
@@ -30,6 +37,13 @@
         <field name="inherit_id" ref="gone.view_parcel"/>
         <field name="arch" type="xml">
             <field name="carrier" position="replace"/> <!-- carrier:possible -->
+            <field name="other" invisible="not carrier and active" string="The carrier of it"/> <!-- carrier:possible -->
+            <field name="more" carrier="1"/>
+            <carrier/>
+            <xpath expr="//field[@name='other']" position="attributes">
+                <attribute name="invisible">not carrier</attribute> <!-- carrier:possible -->
+                <attribute name="help">Which carrier</attribute>
+            </xpath>
         </field>
     </record>
     <record id="filter_parcel" model="ir.filters">

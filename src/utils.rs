@@ -16,9 +16,11 @@ mod visitor;
 pub use visitor::PreTravel;
 
 mod catch_panic;
+mod changes;
 pub use catch_panic::CatchPanic;
 
 mod spawn;
+pub use changes::{Changes, InOrder};
 pub use spawn::Spawn;
 
 mod deadline;

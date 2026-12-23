@@ -18,7 +18,7 @@ use crate::analyze::{Scope, Type, normalize, type_cache};
 use crate::component::{ComponentTemplate, PropType};
 use crate::index::{Index, ModuleName};
 use crate::model::{Field, FieldKind, ModelName, PropertyKind};
-use crate::python::references::{Belongs, DEFAULT, Search};
+use crate::python::references::{Belongs, DEFAULT, Search, is_sql};
 use crate::python::{PropertyUse, PyCompletions, names_in};
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
@@ -575,18 +575,23 @@ impl Backend {
 						location: location(start),
 						caller: None,
 						belongs,
+						defines: false,
 					});
 				}
 			}
 		}
 		let defaults = (names_in(contents, 0..contents.len(), &default).into_iter()).map(|start| start + DEFAULT.len());
 		for start in (names_in(contents, 0..contents.len(), prop).into_iter()).chain(defaults) {
-			if !seen.contains(&start) && !in_comment(file, contents, start) {
-				let is_name = contents[..start].ends_with(DEFAULT) || reads_as_name(contents, start, prop);
+			if !seen.contains(&start)
+				&& !in_comment(file, contents, start)
+				&& let Some(is_code) = is_code_in_xml(contents, start)
+			{
+				let is_name = is_code || contents[..start].ends_with(DEFAULT) || reads_as_name(contents, start, prop);
 				uses.push(PropertyUse {
 					location: location(start),
 					caller: None,
 					belongs: if is_name { Belongs::Unknown } else { Belongs::Word },
+					defines: false,
 				});
 			}
 		}
@@ -1912,6 +1917,7 @@ impl Index {
 		// <attribute name="invisible">..</attribute>, and the field whose attribute it is
 		let mut attribute_name = None::<&str>;
 		let mut attributes_of = None::<&str>;
+		let mut attributes_of_button = false;
 		// <field name="domain">..</field> of an action or a record rule
 		let mut expect_expression = None::<&str>;
 		let mut expression = None::<Expression>;
@@ -2021,7 +2027,7 @@ impl Index {
 								access: outer(&accesses, depth),
 								field: attributes_of,
 								model: None,
-								on_button: false,
+								on_button: attributes_of_button,
 							});
 						}
 						_ => {}
@@ -2348,7 +2354,7 @@ impl Index {
 						} else {
 							arch_model.map(|model| ImStr::from(model.as_str()))
 						},
-						on_button: false,
+						on_button: attributes_of_button,
 					});
 				}
 				Ok(Token::Text { text }) if expect_code_string => {
@@ -2381,6 +2387,11 @@ impl Index {
 					if matches!(end, ElementEnd::Open) && arch_mode {
 						let fields = xpath.map(|expr| (expr.start(), xpath_fields(expr.as_str())));
 						if position == Some("attributes") {
+							let changed = match &xpath {
+								Some(expr) => xpath_steps(expr.as_str()).last().map_or("", |(_, step)| *step),
+								None => element,
+							};
+							attributes_of_button = changed.split('[').next() == Some("button");
 							attributes_of = match &fields {
 								Some((_, fields)) => {
 									(fields.last().filter(|field| field.last && field.name != UNKNOWN_FIELD))
@@ -2742,6 +2753,79 @@ struct Expression<'a> {
 	model: Option<ImStr>,
 	/// Whether it is on a button, whose `context` is about the records of an action.
 	on_button: bool,
+}
+
+/// Whether the name at `start` is in code rather than in a text. None if it is that of an element or
+/// an attribute.
+fn is_code_in_xml(contents: &str, start: usize) -> Option<bool> {
+	const ATTRIBUTES: &[&str] = &[
+		"eval",
+		"expr",
+		"search",
+		"options",
+		"add",
+		"remove",
+		"default_order",
+		"default_group_by",
+	];
+	const FIELDS: &[&str] = &[
+		"code",
+		"domain",
+		"domain_force",
+		"context",
+		"filter",
+		"options",
+		"sort",
+		"arguments",
+	];
+	let holds_code = |attribute: &str| {
+		is_view_expression(attribute) || attribute.starts_with("t-") || ATTRIBUTES.contains(&attribute)
+	};
+	let before = &contents[..start];
+	for (at, _) in before.rmatch_indices('<') {
+		let tag = &before[at + 1..];
+		if tag.trim_start_matches('/').is_empty() || tag.ends_with(':') && !tag.contains(char::is_whitespace) {
+			return None;
+		}
+		if !tag.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '/')) {
+			// `<![CDATA[`, `a < b`
+			continue;
+		}
+		// the quote it is in, and where that began
+		let mut quoted = None;
+		let mut end = None;
+		for (at, c) in tag.char_indices() {
+			match (quoted, c) {
+				(None, '"' | '\'') => quoted = Some((c, at)),
+				(Some((quote, _)), _) if quote == c => quoted = None,
+				(None, '>') => {
+					end = Some(at);
+					break;
+				}
+				_ => {}
+			}
+		}
+		let Some(end) = end else {
+			// <field name="..">
+			let (_, value) = quoted?;
+			let attribute = tag[..value].trim_end().trim_end_matches('=').trim_end();
+			return Some(holds_code(
+				attribute.rsplit(char::is_whitespace).next().unwrap_or_default(),
+			));
+		};
+		let (tag, text) = (&tag[..end], &tag[end..]);
+		let named = (tag.split_once("name="))
+			.and_then(|(_, name)| name.trim_start_matches(['"', '\'']).split(['"', '\'']).next());
+		let is_field = tag.starts_with("field");
+		let rest = &contents[start..];
+		let text_after = &rest[..rest.find('<').unwrap_or(rest.len())];
+		return Some(
+			named.is_some_and(|name| {
+				tag.starts_with("attribute") && holds_code(name) || is_field && FIELDS.contains(&name)
+			}) || is_sql(&[text, text_after].concat()),
+		);
+	}
+	Some(false)
 }
 
 /// Whether an attribute in the arch of a view holds a Python expression on the view's records.

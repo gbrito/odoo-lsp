@@ -83,7 +83,7 @@ use tracing_subscriber::{EnvFilter, fmt as tracing_fmt};
 
 use odoo_lsp::backend::Backend;
 use odoo_lsp::index::Interner;
-use odoo_lsp::utils::{CatchPanic, Deadline, Spawn};
+use odoo_lsp::utils::{CatchPanic, Deadline, InOrder, Spawn};
 
 mod cli;
 
@@ -137,7 +137,9 @@ fn main() {
 			})
 			.custom_method("odoo-lsp/inspect-type", Backend::debug_inspect_type)
 			.custom_method("odoo-lsp/uses", Backend::uses)
+			.custom_method("odoo-lsp/settled", Backend::settled)
 			.finish();
+		let changes = service.inner().changes.clone();
 
 		let service = tower::ServiceBuilder::new()
 			.layer_fn(|inner| Deadline {
@@ -145,6 +147,10 @@ fn main() {
 				after: Duration::from_secs(30),
 			})
 			.layer_fn(Spawn)
+			.layer_fn(|inner| InOrder {
+				inner,
+				changes: changes.clone(),
+			})
 			.layer_fn(CatchPanic)
 			.service(service);
 		Server::new(stdin, stdout, socket)

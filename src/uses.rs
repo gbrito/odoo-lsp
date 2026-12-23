@@ -21,7 +21,7 @@ use crate::index::ModuleName;
 use crate::model::ModelName;
 use crate::prelude::*;
 use crate::python::references::{
-	Belongs, PropertyUse, Search, defines, is_code, names_in, places_of_model, sort_locations,
+	Belongs, PropertyUse, Search, defines, each_once, is_code, names_in, places_of_model, sort_locations, string_around,
 };
 use crate::utils::strict_canonicalize;
 
@@ -38,6 +38,9 @@ pub struct UsesParams {
 	/// Milliseconds after which files are left unread.
 	pub budget: Option<u64>,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct SettledParams {}
 
 #[derive(Debug, Default, Serialize)]
 pub struct Uses {
@@ -101,8 +104,15 @@ impl Backend {
 		}
 	}
 
+	/// `odoo-lsp/settled`: answers when what the client said of its documents has been handled, with
+	/// false if that is still going on after a while.
+	pub async fn settled(&self, _: SettledParams) -> tower_lsp_server::jsonrpc::Result<bool> {
+		Ok(self.changes.settled().await)
+	}
+
 	pub async fn uses(&self, params: UsesParams) -> tower_lsp_server::jsonrpc::Result<Option<Uses>> {
 		self.root_setup.wait(loc!()).await;
+		self.changes.settled().await;
 		// a base class in a file that is not open may have changed
 		self.index.forget_class_types();
 		let until = Instant::now() + params.budget.map_or(DEFAULT_BUDGET, Duration::from_millis);
@@ -185,7 +195,9 @@ impl Backend {
 
 	fn uses_of_property(&self, model: &str, name: &str, search: &Search) -> Option<Uses> {
 		let model_key: ModelName = _G(model)?.into();
-		let definitions = self.property_definitions(model_key, name)?;
+		let mut definitions = self.property_definitions(model_key, name)?;
+		// what was indexed may have moved since
+		definitions.retain(|definition| self.still_defines(definition, name));
 		let (found, unread) = self.property_uses(model_key, name, search);
 		let mut uses = Uses::sorted("property", definitions, found);
 		uses.count_unread(&unread, search);
@@ -197,13 +209,27 @@ impl Backend {
 		Some(uses)
 	}
 
+	/// Whether `name` is still at `definition`, as far as can be told.
+	fn still_defines(&self, definition: &Location, name: &str) -> bool {
+		let text = (definition.uri.to_file_path()).and_then(|file| self.source_text(&file));
+		text.is_none_or(|text| {
+			let line = (text.lines().nth(definition.range.start.line as usize)).unwrap_or_default();
+			let line = line.trim_start();
+			let line = line.strip_prefix("async ").unwrap_or(line).trim_start();
+			let line = line.strip_prefix("def ").unwrap_or(line).trim_start();
+			names_in(line, 0..line.len(), name).first() == Some(&0)
+		})
+	}
+
 	/// Where `model` is named: as a whole string, element text or attribute, or in the id of its
-	/// `ir.model` record.
+	/// `ir.model` record. Its table is in every file it is in, whatever the module depends on.
 	fn uses_of_model(&self, model: ModelName, search: &Search) -> Uses {
 		let name = _R(model);
 		let table = name.replace('.', "_");
 		let record = format!("model_{table}");
-		let files = self.files_seeing(&[model], search);
+		let mut files = self.files_seeing(&[model], search);
+		files.extend(search.files.iter().cloned());
+		let files = each_once(files);
 		let (found, unread) = search.scan(&files, |file| {
 			let Some(contents) = self.source_text(file) else {
 				return Some(vec![]);
@@ -220,6 +246,7 @@ impl Backend {
 				},
 				caller: None,
 				belongs,
+				defines: false,
 			};
 			let named = places_of_model(&contents, name).map(|(start, quoted)| {
 				let belongs = if quoted { Belongs::Symbol } else { Belongs::Unknown };
@@ -227,8 +254,8 @@ impl Backend {
 			});
 			let records = (names_in(&contents, 0..contents.len(), &record).into_iter())
 				.map(|start| place(start, &record, Belongs::Symbol));
-			let tables =
-				(names_in_sql(file, &contents, &table).into_iter()).map(|start| place(start, &table, Belongs::Unknown));
+			let tables = (self.places_of_table(file, &contents, &table).into_iter())
+				.map(|(start, belongs)| place(start, &table, belongs));
 			let mut found = named.chain(records).chain(tables).collect::<Vec<_>>();
 			found.retain(|place| {
 				let start: ByteOffset = rope_conv(place.location.range.start, rope.slice(..));
@@ -249,6 +276,33 @@ impl Backend {
 		uses
 	}
 
+	/// Where the table `name` is in the strings of a Python file or in an SQL one: in a query, or as
+	/// all of a string. That may be a module of the same name as well.
+	fn places_of_table(&self, file: &Path, contents: &str, name: &str) -> Vec<(usize, Belongs)> {
+		let names = names_in(contents, 0..contents.len(), name);
+		let extension = file.extension().and_then(|ext| ext.to_str());
+		if names.is_empty() || extension == Some("sql") {
+			return names.into_iter().map(|start| (start, Belongs::Unknown)).collect();
+		}
+		if extension != Some("py") {
+			return vec![];
+		}
+		let Ok(ast) = crate::index::parse_python(contents) else {
+			return names.into_iter().map(|start| (start, Belongs::Unknown)).collect();
+		};
+		let is_module = _G(name).is_some_and(|module| self.index.module_dir(module.into()).is_some());
+		(names.into_iter())
+			.filter_map(|start| {
+				let string = string_around(ast.root_node(), start..start + name.len())?;
+				let text = &contents[string.byte_range()];
+				let alone = matches!(contents[..start].chars().next_back(), Some('"' | '\''))
+					&& matches!(contents[start + name.len()..].chars().next(), Some('"' | '\'' | '.'));
+				let is_table = if alone { !is_module } else { is_code(text) };
+				Some((start, if is_table { Belongs::Unknown } else { Belongs::Word }))
+			})
+			.collect()
+	}
+
 	/// How often `name` is in the files of [`Search::files`] that cannot see `owners`, and which
 	/// of these were not read.
 	fn unrelated_names(&self, owners: &[ModelName], name: &str, search: &Search) -> (usize, Vec<PathBuf>) {
@@ -265,34 +319,6 @@ impl Backend {
 	}
 }
 
-/// Where the table `name` is in the SQL of a file.
-fn names_in_sql(file: &Path, contents: &str, name: &str) -> Vec<usize> {
-	let mut names = names_in(contents, 0..contents.len(), name);
-	match file.extension().and_then(|ext| ext.to_str()) {
-		_ if names.is_empty() => {}
-		Some("sql") => {}
-		Some("py") => {
-			let Ok(ast) = crate::index::parse_python(contents) else {
-				return names;
-			};
-			names.retain(|&start| {
-				let mut node = ast.root_node().descendant_for_byte_range(start, start + name.len());
-				while let Some(outer) = node
-					&& outer.kind() != "string"
-				{
-					node = outer.parent();
-				}
-				node.is_some_and(|string| {
-					let text = &contents[string.byte_range()];
-					text.contains(' ') && is_code(text)
-				})
-			});
-		}
-		_ => names.clear(),
-	}
-	names
-}
-
 impl Uses {
 	fn count_unread(&mut self, unread: &[PathBuf], search: &Search) {
 		let first = unread.iter().filter(|file| search.covers(file)).count();
@@ -301,16 +327,24 @@ impl Uses {
 	}
 
 	fn sorted(kind: &'static str, mut definitions: Vec<Location>, found: Vec<PropertyUse>) -> Self {
-		sort_locations(&mut definitions);
-		definitions.dedup();
-		let defined = |place: &Location| definitions.iter().any(|definition| defines(definition, place));
 		let mut uses = Self {
 			kind,
 			..Default::default()
 		};
-		for PropertyUse { location, belongs, .. } in found {
+		for PropertyUse {
+			location,
+			belongs,
+			defines: is_definition,
+			..
+		} in found
+		{
+			let is_known = definitions.iter().any(|definition| defines(definition, &location));
 			match belongs {
-				_ if defined(&location) => {}
+				// one that was not there when the file was indexed
+				Belongs::Symbol if is_definition && !is_known => definitions.push(location),
+				Belongs::Symbol if is_definition => {}
+				// `BaseModel`, which is no model
+				Belongs::Unknown if is_definition && is_known => {}
 				Belongs::Symbol => uses.uses.push(location),
 				Belongs::Unknown => uses.possible.push(location),
 				Belongs::Model(model) => *uses.elsewhere.entry(_R(model).to_string()).or_default() += 1,
@@ -321,6 +355,8 @@ impl Uses {
 			sort_locations(locations);
 			locations.dedup();
 		}
+		sort_locations(&mut definitions);
+		definitions.dedup();
 		uses.definitions = definitions;
 		uses
 	}
@@ -333,7 +369,9 @@ pub(crate) fn in_comment(file: &Path, contents: &str, start: usize) -> bool {
 	let line = before.rsplit('\n').next().unwrap_or_default().trim_start();
 	match file.extension().and_then(|ext| ext.to_str()) {
 		Some("xml") => before.rfind("<!--") > before.rfind("-->"),
-		Some("js") => line.starts_with("//") || line.starts_with('*') || line.starts_with("/*"),
+		Some("js") => {
+			line.starts_with("//") || (line.starts_with('*') || line.starts_with("/*")) && !line.contains("*/")
+		}
 		Some("py") => line.starts_with('#'),
 		_ => false,
 	}
