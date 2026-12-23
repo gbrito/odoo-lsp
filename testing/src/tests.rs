@@ -543,6 +543,7 @@ fn assert_as_marked(root: &Path, answer: &serde_json::Value, mut expected: HashM
 		"{elsewhere:?}"
 	);
 	assert_eq!(answer["unread"], 0);
+	assert_eq!(answer["unread_elsewhere"], 0);
 }
 
 #[rstest]
@@ -666,6 +667,31 @@ async fn uses_of_a_name_that_is_a_word() {
 			"client/app/views/carrier_views.xml:12"
 		]
 	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
+/// Without any time, nothing is read, and that is said.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn uses_say_what_was_not_read() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/uses");
+	let mut server = start_server(&root).await;
+	let parcel = root.join("client/app/models/parcel.py");
+	let uri = open(&mut server, &parcel);
+	let answer = (server.request::<UsesRequest>(serde_json::json!({
+		"textDocument": {"uri": uri},
+		"position": position_of(&parcel, "gross_kg"),
+		"first": [Url::from_file_path(root.join("client")).unwrap()],
+		"budget": 0,
+	})))
+	.await
+	.expect("uses failed")
+	.expect("no symbol");
+	assert_eq!(answer["uses"], serde_json::json!([]));
+	assert!(answer["unread"].as_u64().unwrap() > 20, "{}", answer["unread"]);
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());

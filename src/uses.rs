@@ -56,8 +56,10 @@ pub struct Uses {
 	pub unrelated: usize,
 	/// How often the name is a word of a text.
 	pub words: usize,
-	/// Files not read within the budget.
+	/// Files in [`UsesParams::first`] not read within the budget.
 	pub unread: usize,
+	/// The other ones.
+	pub unread_elsewhere: usize,
 }
 
 /// What is at a position.
@@ -185,12 +187,13 @@ impl Backend {
 		let model_key: ModelName = _G(model)?.into();
 		let definitions = self.property_definitions(model_key, name)?;
 		let (found, unread) = self.property_uses(model_key, name, search);
-		let mut uses = Uses::sorted("property", definitions, found, unread);
+		let mut uses = Uses::sorted("property", definitions, found);
+		uses.count_unread(&unread, search);
 		uses.model = Some(model.to_string());
 		uses.name = Some(name.to_string());
 		let (unrelated, unread) = self.unrelated_names(&self.property_owners(model_key, name), name, search);
 		uses.unrelated = unrelated;
-		uses.unread += unread;
+		uses.count_unread(&unread, search);
 		Some(uses)
 	}
 
@@ -237,7 +240,8 @@ impl Backend {
 			.and_then(|entry| Some(entry.base.as_ref()?.0.clone().into()))
 			.into_iter()
 			.collect();
-		let mut uses = Uses::sorted("model", definitions, found, unread);
+		let mut uses = Uses::sorted("model", definitions, found);
+		uses.count_unread(&unread, search);
 		// only what is outside the client's code is not listed
 		uses.possible
 			.retain(|location| (location.uri.to_file_path()).is_some_and(|file| search.covers(&file)));
@@ -245,9 +249,9 @@ impl Backend {
 		uses
 	}
 
-	/// How often `name` is in the files of [`Search::files`] that cannot see `owners`, and how
-	/// many of these were not read.
-	fn unrelated_names(&self, owners: &[ModelName], name: &str, search: &Search) -> (usize, usize) {
+	/// How often `name` is in the files of [`Search::files`] that cannot see `owners`, and which
+	/// of these were not read.
+	fn unrelated_names(&self, owners: &[ModelName], name: &str, search: &Search) -> (usize, Vec<PathBuf>) {
 		let seeing = self.files_seeing(owners, search).into_iter().collect::<HashSet<_>>();
 		let files = (search.files.iter())
 			.filter(|file| !seeing.contains(*file))
@@ -290,13 +294,18 @@ fn names_in_sql(file: &Path, contents: &str, name: &str) -> Vec<usize> {
 }
 
 impl Uses {
-	fn sorted(kind: &'static str, mut definitions: Vec<Location>, found: Vec<PropertyUse>, unread: usize) -> Self {
+	fn count_unread(&mut self, unread: &[PathBuf], search: &Search) {
+		let first = unread.iter().filter(|file| search.covers(file)).count();
+		self.unread += first;
+		self.unread_elsewhere += unread.len() - first;
+	}
+
+	fn sorted(kind: &'static str, mut definitions: Vec<Location>, found: Vec<PropertyUse>) -> Self {
 		sort_locations(&mut definitions);
 		definitions.dedup();
 		let defined = |place: &Location| definitions.iter().any(|definition| defines(definition, place));
 		let mut uses = Self {
 			kind,
-			unread,
 			..Default::default()
 		};
 		for PropertyUse { location, belongs, .. } in found {

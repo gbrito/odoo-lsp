@@ -80,8 +80,13 @@ impl Backend {
 	}
 
 	/// Every use of `prop` of `model` in the files that can see `model`, and in the folders of
-	/// `search` every other place holding that name. Also how many files were not read in time.
-	pub(crate) fn property_uses(&self, model: ModelName, prop: &str, search: &Search) -> (Vec<PropertyUse>, usize) {
+	/// `search` every other place holding that name. Also which files were not read in time.
+	pub(crate) fn property_uses(
+		&self,
+		model: ModelName,
+		prop: &str,
+		search: &Search,
+	) -> (Vec<PropertyUse>, Vec<PathBuf>) {
 		let owners = self.property_owners(model, prop);
 		let family = (owners.iter())
 			.flat_map(|&owner| self.model_family(owner, prop))
@@ -669,26 +674,26 @@ pub(crate) fn sort_locations(locations: &mut [Location]) {
 /// populate a model, which holds the model while it waits on rayon; a rayon worker waiting there
 /// can be handed another file, and block forever on the model its own thread holds.
 ///
-/// Stops at `until`, and says how many files were not read by then: `f` gives None for one it had
-/// no time to finish.
+/// Stops at `until`, and says which files were not read by then: `f` gives None for one it had no
+/// time to finish.
 fn scan<T: Send>(
 	files: &[PathBuf],
 	until: Option<Instant>,
 	f: impl Fn(&Path) -> Option<Vec<T>> + Sync,
-) -> (Vec<T>, usize) {
+) -> (Vec<T>, Vec<PathBuf>) {
 	let next = std::sync::atomic::AtomicUsize::new(0);
 	let threads = std::thread::available_parallelism()
 		.map_or(4, |n| n.get())
 		.min(files.len())
 		.max(1);
-	let read = std::sync::atomic::AtomicUsize::new(0);
+	let read = (files.iter())
+		.map(|_| std::sync::atomic::AtomicBool::new(false))
+		.collect::<Vec<_>>();
 	let failed = std::sync::Mutex::new(vec![]);
 	// One file failing must not cost what was found in the others.
-	let try_file = |file: &Path| {
-		let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(file))).ok()?;
-		if found.is_some() {
-			read.fetch_add(1, Relaxed);
-		}
+	let try_file = |nth: usize| {
+		let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&files[nth]))).ok()?;
+		read[nth].store(found.is_some(), Relaxed);
 		Some(found.unwrap_or_default())
 	};
 	let mut found: Vec<T> = std::thread::scope(|scope| {
@@ -696,12 +701,14 @@ fn scan<T: Send>(
 			.map(|_| {
 				scope.spawn(|| {
 					let mut found = vec![];
-					while until.is_none_or(|until| Instant::now() < until)
-						&& let Some(file) = files.get(next.fetch_add(1, Relaxed))
-					{
-						match try_file(file) {
+					while until.is_none_or(|until| Instant::now() < until) {
+						let nth = next.fetch_add(1, Relaxed);
+						if nth >= files.len() {
+							break;
+						}
+						match try_file(nth) {
 							Some(uses) => found.extend(uses),
-							None => failed.lock().unwrap().push(file),
+							None => failed.lock().unwrap().push(nth),
 						}
 					}
 					found
@@ -713,11 +720,15 @@ fn scan<T: Send>(
 			.collect()
 	});
 	// what failed may only have waited too long for a model another thread was busy with
-	for file in failed.into_inner().unwrap() {
-		warn!("reading {} again", file.display());
-		found.extend(try_file(file).into_iter().flatten());
+	for nth in failed.into_inner().unwrap() {
+		warn!("reading {} again", files[nth].display());
+		found.extend(try_file(nth).into_iter().flatten());
 	}
-	(found, files.len() - read.load(Relaxed))
+	let unread = (files.iter().zip(read))
+		.filter(|(_, read)| !read.load(Relaxed))
+		.map(|(file, _)| file.clone())
+		.collect();
+	(found, unread)
 }
 
 /// Which files are read, and until when.
@@ -757,7 +768,7 @@ impl Search {
 		&self,
 		files: &[PathBuf],
 		f: impl Fn(&Path) -> Option<Vec<T>> + Sync,
-	) -> (Vec<T>, usize) {
+	) -> (Vec<T>, Vec<PathBuf>) {
 		scan(files, self.until, f)
 	}
 }
