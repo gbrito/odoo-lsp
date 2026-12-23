@@ -400,6 +400,27 @@ impl Backend {
 			warn!("No workspace folders were detected");
 		}
 
+		// A client started below the project (an agent that `cd`'d into an addons repo, an editor
+		// opened on one module) still means the project: take the nearest directory up with a config.
+		// The search stops below the home directory (or `/`), so a stray config there never claims
+		// every project.
+		let home = std::env::home_dir();
+		let mut workspaces = workspaces
+			.into_iter()
+			.map(|dir| match project_dir(&dir, home.as_deref()) {
+				Some(project) if project != dir => {
+					info!(
+						"using the project config in {} for {}",
+						project.display(),
+						dir.display()
+					);
+					project.to_path_buf()
+				}
+				_ => dir,
+			})
+			.collect::<Vec<_>>();
+		workspaces.dedup();
+
 		'outer: for dir in workspaces {
 			for choice in [".odoo_lsp", ".odoo_lsp.json"] {
 				let workspace = Path::new(&dir);
@@ -1972,6 +1993,17 @@ impl Text {
 		debug!("(damage_zone)\nseed={seed:?}\n out={out:?}");
 		(!out.is_empty()).then(|| out.map_unit(ByteOffset))
 	}
+}
+
+/// The nearest of `dir` and its parents with an `.odoo_lsp` config, short of `ceiling` and `/`.
+fn project_dir<'a>(dir: &'a Path, ceiling: Option<&Path>) -> Option<&'a Path> {
+	dir.ancestors()
+		.take_while(|dir| dir.parent().is_some() && ceiling != Some(*dir))
+		.find(|dir| {
+			[".odoo_lsp", ".odoo_lsp.json"]
+				.iter()
+				.any(|choice| dir.join(choice).is_file())
+		})
 }
 
 #[cfg(test)]

@@ -423,3 +423,22 @@ class Foo(models.Model):
 	assert_eq!(insert_text("no_args").as_deref(), Some("no_args()$0"));
 	assert_eq!(insert_text("with_args").as_deref(), Some("with_args(${1:})$0"));
 }
+
+#[test]
+fn test_project_dir_searches_parents_up_to_the_ceiling() {
+	let base = std::env::temp_dir().join(format!("odoo-lsp-project-dir-{}", std::process::id()));
+	let project = base.join("home").join("project");
+	let module = project.join("addons").join("repo").join("module");
+	std::fs::create_dir_all(&module).unwrap();
+	std::fs::write(project.join(".odoo_lsp"), "{}").unwrap();
+	let home = base.join("home");
+
+	assert_eq!(project_dir(&module, Some(&home)), Some(project.as_path()));
+	assert_eq!(project_dir(&project, Some(&home)), Some(project.as_path()));
+	// A config at or above the ceiling is not taken.
+	std::fs::remove_file(project.join(".odoo_lsp")).unwrap();
+	std::fs::write(home.join(".odoo_lsp"), "{}").unwrap();
+	assert_eq!(project_dir(&module, Some(&home)), None);
+
+	_ = std::fs::remove_dir_all(&base);
+}
