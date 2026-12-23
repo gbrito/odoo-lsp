@@ -22,6 +22,7 @@ pub fn setup_lsp_server(concurrency_level: Option<usize>) -> async_lsp::ServerSo
 	isolate_index_cache();
 	let (service, socket) = LspService::build(Backend::new)
 		.custom_method("odoo-lsp/inspect-type", Backend::debug_inspect_type)
+		.custom_method("odoo-lsp/uses", Backend::uses)
 		.finish();
 
 	let service = ServiceBuilder::new()

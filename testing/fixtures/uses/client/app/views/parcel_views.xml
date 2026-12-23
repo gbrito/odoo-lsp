@@ -1,0 +1,36 @@
+<odoo>
+    <record id="view_parcel_form" model="ir.ui.view">
+        <field name="model">x.parcel</field>
+        <field name="arch" type="xml">
+            <form>
+                <!-- gross_kg is entered by hand -->
+                <field name="gross_kg"/> <!-- use -->
+                <field name="net_kg" invisible="not gross_kg"/> <!-- use -->
+                <field name="line_ids" context="{'default_gross_kg': 1}"> <!-- elsewhere -->
+                    <list>
+                        <field name="gross_kg" readonly="parent.gross_kg &gt; 1"/> <!-- elsewhere use -->
+                    </list>
+                </field>
+            </form>
+        </field>
+    </record>
+    <record id="view_parcel_form_more" model="ir.ui.view">
+        <field name="inherit_id" ref="view_parcel_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='line_ids']/list/field[@name='gross_kg']" position="after"> <!-- elsewhere -->
+                <field name="parcel_id" column_invisible="parent.gross_kg == 0"/> <!-- use -->
+            </xpath>
+            <xpath expr="//field[@name='gross_kg']" position="attributes"> <!-- use -->
+                <attribute name="readonly">gross_kg &gt; 3</attribute> <!-- use -->
+            </xpath>
+        </field>
+    </record>
+    <record id="action_parcel" model="ir.actions.act_window">
+        <field name="res_model">x.parcel</field>
+        <field name="domain">[('gross_kg', '>', 1)]</field> <!-- use -->
+        <field name="context">{'default_gross_kg': 1}</field> <!-- use -->
+    </record>
+    <template id="parcel_page">
+        <span t-field="parcel.gross_kg"/> <!-- possible -->
+    </template>
+</odoo>

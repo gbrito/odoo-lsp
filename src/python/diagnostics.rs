@@ -221,7 +221,8 @@ impl Backend {
 					}
 					Some(PyCompletions::Mapped) => {
 						// First validate the field name
-						self.diagnose_mapped(current_path, 
+						self.diagnose_mapped(
+							current_path,
 							rope,
 							diagnostics,
 							&contents,
@@ -232,7 +233,8 @@ impl Backend {
 							true,
 						);
 						// Then validate the operator and subdomain if applicable
-						self.diagnose_domain_tuple_from_field(current_path, 
+						self.diagnose_domain_tuple_from_field(
+							current_path,
 							rope,
 							diagnostics,
 							&contents,
@@ -265,7 +267,8 @@ impl Backend {
 			// post-process for field_descriptors
 			for &(descriptor, node) in &field_descriptors {
 				match descriptor {
-					"compute" | "search" | "inverse" | "related" => self.diagnose_mapped(current_path, 
+					"compute" | "search" | "inverse" | "related" => self.diagnose_mapped(
+						current_path,
 						rope,
 						diagnostics,
 						&contents,
@@ -309,7 +312,8 @@ impl Backend {
 							continue;
 						};
 
-						self.diagnose_domain(current_path, 
+						self.diagnose_domain(
+							current_path,
 							rope,
 							diagnostics,
 							&contents,
@@ -876,7 +880,8 @@ impl Backend {
 			model,
 			single_field,
 			mut range,
-		}) = self.gather_mapped(current_path, 
+		}) = self.gather_mapped(
+			current_path,
 			root,
 			match_,
 			None,
@@ -1018,7 +1023,8 @@ impl Backend {
 						child
 					};
 
-					self.diagnose_domain_tuple(current_path, 
+					self.diagnose_domain_tuple(
+						current_path,
 						rope,
 						diagnostics,
 						contents,
@@ -1164,7 +1170,8 @@ impl Backend {
 				return;
 			};
 			// Fall through with tuple_node from parenthesized context
-			return self.diagnose_domain_tuple_operator(current_path, 
+			return self.diagnose_domain_tuple_operator(
+				current_path,
 				rope,
 				diagnostics,
 				contents,
@@ -1177,7 +1184,8 @@ impl Backend {
 			);
 		};
 
-		self.diagnose_domain_tuple_operator(current_path, 
+		self.diagnose_domain_tuple_operator(
+			current_path,
 			rope,
 			diagnostics,
 			contents,
@@ -1346,7 +1354,8 @@ impl Backend {
 			if let Some(sub_comodel) = self.index.models.get_field_comodel(model_name, base_field_name) {
 				let sub_comodel_name = _R(sub_comodel);
 				// Recurse into the subdomain
-				self.diagnose_domain(current_path, 
+				self.diagnose_domain(
+					current_path,
 					rope,
 					diagnostics,
 					contents,
@@ -1406,7 +1415,8 @@ impl Backend {
 		if let Some(field_node) = field_node
 			&& field_node.kind() == "string"
 		{
-			self.diagnose_mapped(current_path, 
+			self.diagnose_mapped(
+				current_path,
 				rope,
 				diagnostics,
 				contents,
@@ -1547,7 +1557,8 @@ impl Backend {
 			if let Some(sub_comodel) = self.index.models.get_field_comodel(comodel_name, base_field_name) {
 				let sub_comodel_name = _R(sub_comodel);
 				// Recurse into the subdomain with the resolved comodel
-				self.diagnose_domain(current_path, 
+				self.diagnose_domain(
+					current_path,
 					rope,
 					diagnostics,
 					contents,

@@ -8,6 +8,9 @@ use std::path::PathBuf;
 
 use super::*;
 
+/// What is asked of a class, in the text of the file it is in.
+type InClass<'a> = dyn Fn(Node<'_>, &str, Option<PathSymbol>) -> Option<TypeId> + 'a;
+
 /// How many base classes, or files a name is imported through, are followed.
 const MAX_DEPTH: usize = 8;
 
@@ -60,7 +63,8 @@ fn methods_of<'node>(class: Node<'node>, contents: &str) -> Vec<(Node<'node>, bo
 		.filter_map(|node| match node.kind() {
 			"function_definition" => Some((node, false)),
 			"decorated_definition" => {
-				let method = (node.child_by_field_name("definition")).filter(|it| it.kind() == "function_definition")?;
+				let method =
+					(node.child_by_field_name("definition")).filter(|it| it.kind() == "function_definition")?;
 				let property = (node.named_children(&mut node.walk()))
 					.any(|it| it.kind() == "decorator" && contents[it.byte_range()].trim_end().ends_with("property"));
 				Some((method, property))
@@ -99,8 +103,9 @@ impl Index {
 		method: &str,
 	) -> Option<TypeId> {
 		self.in_class_or_bases(class, contents, path, MAX_DEPTH, &|class, contents, path| {
-			let (node, _) = (methods_of(class, contents).into_iter())
-				.find(|(node, _)| (node.child_by_field_name("name")).is_some_and(|it| &contents[it.byte_range()] == method))?;
+			let (node, _) = (methods_of(class, contents).into_iter()).find(|(node, _)| {
+				(node.child_by_field_name("name")).is_some_and(|it| &contents[it.byte_range()] == method)
+			})?;
 			self.once_per_class(class, contents, path, &format!("{method}()"), || {
 				self.returned_by(node, contents, path)
 			})
@@ -114,7 +119,7 @@ impl Index {
 		contents: &str,
 		path: Option<PathSymbol>,
 		depth: usize,
-		find: &dyn Fn(Node<'_>, &str, Option<PathSymbol>) -> Option<TypeId>,
+		find: &InClass<'_>,
 	) -> Option<TypeId> {
 		if let Some(found) = find(class, contents, path) {
 			return Some(found);
@@ -130,7 +135,7 @@ impl Index {
 					path,
 					&contents[base.byte_range()],
 					depth,
-					&mut |base, contents, path| self.in_class_or_bases(base, contents, path, depth, find),
+					&|base, contents, path| self.in_class_or_bases(base, contents, path, depth, find),
 				)
 			})
 	}
@@ -143,7 +148,7 @@ impl Index {
 		path: Option<PathSymbol>,
 		name: &str,
 		depth: usize,
-		then: &mut dyn FnMut(Node<'_>, &str, Option<PathSymbol>) -> Option<TypeId>,
+		then: &InClass<'_>,
 	) -> Option<TypeId> {
 		if let Some(class) = class_named(root, contents, name) {
 			return then(class, contents, path);
@@ -186,7 +191,10 @@ impl Index {
 				return match member {
 					Some(member) => {
 						let dot = if module.ends_with('.') { "" } else { "." };
-						Some((self.module_file(&format!("{module}{dot}{imported}"), path)?, member.to_string()))
+						Some((
+							self.module_file(&format!("{module}{dot}{imported}"), path)?,
+							member.to_string(),
+						))
 					}
 					None => Some((self.module_file(module, path)?, imported.to_string())),
 				};
@@ -222,7 +230,7 @@ impl Index {
 			.find(|file| file.is_file())
 	}
 
-	fn module_dir(&self, module: crate::index::ModuleName) -> Option<PathBuf> {
+	pub(crate) fn module_dir(&self, module: crate::index::ModuleName) -> Option<PathBuf> {
 		(self.roots.iter()).find_map(|root| Some(root.key().join(root.get(&module)?.path.as_str())))
 	}
 
@@ -259,8 +267,7 @@ impl Index {
 	) -> Option<TypeId> {
 		let base_scope = self.scope_of_file(class, contents, path);
 		for (method, property) in methods_of(class, contents) {
-			if property
-				&& (method.child_by_field_name("name")).is_some_and(|name| &contents[name.byte_range()] == attr)
+			if property && (method.child_by_field_name("name")).is_some_and(|name| &contents[name.byte_range()] == attr)
 			{
 				return self.returned_by(method, contents, path);
 			}
@@ -351,7 +358,9 @@ impl Index {
 
 	/// `path` parsed, from the cache if it has not changed since.
 	pub(super) fn parsed_file(&self, path: &std::path::Path) -> Option<Arc<crate::index::AstCacheItem>> {
-		let stamp = std::fs::metadata(path).ok().map(|meta| (meta.modified().ok(), meta.len()));
+		let stamp = std::fs::metadata(path)
+			.ok()
+			.map(|meta| (meta.modified().ok(), meta.len()));
 		if let Some(cached) = self.ast_cache.get(&path.to_path_buf())
 			&& cached.stamp == stamp
 		{

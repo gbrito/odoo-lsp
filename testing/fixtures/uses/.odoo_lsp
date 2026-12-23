@@ -1,0 +1,9 @@
+{
+  "module": {
+    "roots": [
+      "odoo/addons",
+      "core",
+      "client"
+    ]
+  }
+}

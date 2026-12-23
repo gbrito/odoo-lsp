@@ -18,9 +18,11 @@ use crate::analyze::{Scope, Type, normalize, type_cache};
 use crate::component::{ComponentTemplate, PropType};
 use crate::index::{Index, ModuleName};
 use crate::model::{Field, FieldKind, ModelName, PropertyKind};
+use crate::python::references::Belongs;
 use crate::python::{PropertyUse, PyCompletions, names_in};
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
+use crate::uses::{SymbolAt, in_comment, located, reads_as_name};
 use crate::{ImStr, errloc, format_loc, some, utils::*};
 use crate::{backend::Backend, backend::Text};
 
@@ -519,7 +521,8 @@ impl Backend {
 		}
 		Ok(false)
 	}
-	/// Uses of the field or method `prop` of one of `family` in an XML file: `<field name>` in
+	/// Uses of the field or method `prop` of one of `family` in an XML file, and its other places
+	/// in the file: `<field name>` in
 	/// records and view archs, `<button name>` and the expressions and field names in the
 	/// attributes of a view, resolved like go-to-definition.
 	pub(crate) fn xml_property_uses_in(
@@ -536,6 +539,11 @@ impl Backend {
 		let rope = Rope::from_str(contents);
 		let default = format!("default_{prop}");
 		let mut uses = vec![];
+		let mut seen = HashSet::new();
+		let location = |start: usize| Location {
+			uri: uri.clone(),
+			range: rope_conv((start..start + prop.len()).map_unit(ByteOffset), rope.slice(..)),
+		};
 		for record in record_spans(contents) {
 			let text = &contents[record.clone()];
 			let mut candidates = names_in(text, 0..text.len(), prop);
@@ -557,16 +565,25 @@ impl Backend {
 				let Some((needle, model)) = self.xml_property_at(&refs, current_module) else {
 					continue;
 				};
-				if needle == prop && family.contains(&ModelName::from(model)) {
+				let belongs = self.belongs(Some(model.into()), family, prop);
+				if needle == prop && belongs != Belongs::Unknown {
 					let start = record.start + start;
+					seen.insert(start);
 					uses.push(PropertyUse {
-						location: Location {
-							uri: uri.clone(),
-							range: rope_conv((start..start + prop.len()).map_unit(ByteOffset), rope.slice(..)),
-						},
+						location: location(start),
 						caller: None,
+						belongs,
 					});
 				}
+			}
+		}
+		for start in names_in(contents, 0..contents.len(), prop) {
+			if !seen.contains(&start) && reads_as_name(contents, start, prop) && !in_comment(file, contents, start) {
+				uses.push(PropertyUse {
+					location: location(start),
+					caller: None,
+					belongs: Belongs::Unknown,
+				});
 			}
 		}
 		uses
@@ -724,8 +741,21 @@ impl Backend {
 		params: ReferenceParams,
 		rope: RopeSlice<'_>,
 	) -> anyhow::Result<Option<Vec<Location>>> {
-		let position = params.text_document_position.position;
-		let uri = &params.text_document_position.text_document.uri;
+		let TextDocumentPositionParams {
+			text_document: TextDocumentIdentifier { uri },
+			position,
+		} = &params.text_document_position;
+		let symbol = self.xml_symbol_at(uri, *position, rope)?;
+		self.symbol_references(&some!(uri.to_file_path()), symbol)
+	}
+
+	/// What is named at `position`, as far as its uses can be listed.
+	pub(crate) fn xml_symbol_at(
+		&self,
+		uri: &Uri,
+		position: Position,
+		rope: RopeSlice<'_>,
+	) -> anyhow::Result<Option<SymbolAt>> {
 		let path = some!(uri.to_file_path());
 		let (slice, cursor_by_char, _) = self.record_slice(rope, uri, position)?;
 		let slice_str = Cow::from(slice);
@@ -735,7 +765,7 @@ impl Backend {
 		if refs.expression.is_some()
 			&& let Some((prop, model)) = self.xml_property_at(&refs, current_module)
 		{
-			return self.property_references(&path, _R(model), &prop);
+			return Ok(Some(SymbolAt::property(_R(model), &prop)));
 		}
 		let model_filter = self.xml_model_filter(&refs, current_module);
 		let XmlRefs {
@@ -748,16 +778,20 @@ impl Backend {
 		match ref_kind {
 			Some(RefKind::PropertyName(access)) | Some(RefKind::MethodName(access)) => {
 				let (prop, model) = some!(self.xml_property_target(cursor_value, &access, model_filter.as_deref()));
-				self.property_references(&path, _R(model), &prop)
+				Ok(Some(SymbolAt::property(_R(model), &prop)))
 			}
 			Some(RefKind::Model) => {
 				let model = some!(_G(cursor_value));
-				self.model_references(&path, &model.into())
+				Ok(Some(SymbolAt::Model(model.into())))
 			}
-			Some(RefKind::Ref(_)) | Some(RefKind::Id) => self.xml_id_references(&path, cursor_value, current_module),
-			Some(RefKind::TInherit) | Some(RefKind::TCall) => self.index.template_references(cursor_value, true),
-			Some(RefKind::TName) => self.index.template_references(cursor_value, false),
-			Some(RefKind::ConfigParameterKey) => self.index.config_parameter_references(cursor_value),
+			Some(RefKind::Ref(_)) | Some(RefKind::Id) => {
+				located(self.xml_id_references(&path, cursor_value, current_module))
+			}
+			Some(RefKind::TInherit) | Some(RefKind::TCall) => {
+				located(self.index.template_references(cursor_value, true))
+			}
+			Some(RefKind::TName) => located(self.index.template_references(cursor_value, false)),
+			Some(RefKind::ConfigParameterKey) => located(self.index.config_parameter_references(cursor_value)),
 			Some(RefKind::PyExpr(_))
 			| Some(RefKind::PropOf(..))
 			| Some(RefKind::Component)
@@ -2000,9 +2034,7 @@ impl Index {
 						"name" if value_in_range => {
 							ref_at_cursor = Some((value.as_str(), value.range()));
 							ref_kind = Some(RefKind::PropertyName(
-								(accesses.iter())
-									.map(|access| (access.start, access.field))
-									.collect(),
+								(accesses.iter()).map(|access| (access.start, access.field)).collect(),
 							));
 						}
 						"name" if !arch_mode && matches!(value.as_str(), "model" | "res_model") => {
@@ -2693,12 +2725,7 @@ struct Expression<'a> {
 fn is_view_expression(attribute: &str) -> bool {
 	matches!(
 		attribute,
-		"invisible"
-			| "readonly"
-			| "required"
-			| "column_invisible"
-			| "domain" | "filter_domain"
-			| "context" | "attrs"
+		"invisible" | "readonly" | "required" | "column_invisible" | "domain" | "filter_domain" | "context" | "attrs"
 	) || attribute.starts_with("decoration-")
 		|| is_python_expression_attribute(attribute)
 }
@@ -2730,7 +2757,9 @@ fn path_at(text: &str, offset: usize) -> Vec<(usize, &str)> {
 	let start = text[..offset]
 		.rfind(|c: char| !is_name(c) && c != '.')
 		.map_or(0, |at| at + text[at..].chars().next().map_or(1, char::len_utf8));
-	let end = text[offset..].find(|c: char| !is_name(c)).map_or(text.len(), |at| offset + at);
+	let end = text[offset..]
+		.find(|c: char| !is_name(c))
+		.map_or(text.len(), |at| offset + at);
 	let mut names = vec![];
 	let mut at = start;
 	for name in text[start..end].split('.') {
@@ -2827,9 +2856,14 @@ fn xpath_name_at(expr: &str, offset: usize) -> (Vec<(usize, &str)>, Option<(usiz
 		return none;
 	}
 	let start = expr[..offset].rfind(|c| !is_name(c)).map_or(0, |at| at + 1);
-	let end = expr[offset..].find(|c| !is_name(c)).map_or(expr.len(), |at| offset + at);
+	let end = expr[offset..]
+		.find(|c| !is_name(c))
+		.map_or(expr.len(), |at| offset + at);
 	let quoted = expr[..start].ends_with(['"', '\'']);
-	let test = expr[..start].trim_end_matches(['"', '\'']).trim_end().trim_end_matches('=');
+	let test = expr[..start]
+		.trim_end_matches(['"', '\''])
+		.trim_end()
+		.trim_end_matches('=');
 	let test = test.trim_end();
 	let Some(node) = test.strip_suffix("@name").and_then(|test| test.strip_suffix('[')) else {
 		return none;
@@ -2840,7 +2874,10 @@ fn xpath_name_at(expr: &str, offset: usize) -> (Vec<(usize, &str)>, Option<(usiz
 	let before = (xpath_fields(expr).into_iter())
 		.filter(|field| {
 			// of the steps before the one the name is in, not another predicate of the same
-			field.start < start && xpath_steps(expr).iter().any(|(at, _)| (field.start..start).contains(at))
+			field.start < start
+				&& xpath_steps(expr)
+					.iter()
+					.any(|(at, _)| (field.start..start).contains(at))
 		})
 		.map(|field| (field.start, field.name))
 		.collect();
@@ -2968,9 +3005,7 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 	let is_name = |c: char| c.is_alphanumeric() || c == '_';
 	let ast = python_parser().parse(code, None)?;
 	let mut node = ast.root_node().descendant_for_byte_range(offset, offset)?;
-	let mut path = (expression.access.iter())
-		.map(|(_, field)| *field)
-		.collect::<Vec<_>>();
+	let mut path = (expression.access.iter()).map(|(_, field)| *field).collect::<Vec<_>>();
 	let start = code.get(..offset)?.rfind(|c| !is_name(c)).map_or(0, |at| at + 1);
 	let name = &code[start..offset + code[offset..].find(|c| !is_name(c)).unwrap_or(code.len() - offset)];
 	// the records an attribute of a field is about are those it can hold
@@ -3020,7 +3055,11 @@ fn expression_path(code: &str, offset: usize, expression: &Expression) -> Option
 			path.push(field);
 			return Some((false, path.join(".")));
 		}
-		let pair = if parent.kind() == "pair" { parent } else { parent.parent()? };
+		let pair = if parent.kind() == "pair" {
+			parent
+		} else {
+			parent.parent()?
+		};
 		let key = pair.child_by_field_name("key")?;
 		if !code[key.byte_range()].contains("group_by") {
 			return None;

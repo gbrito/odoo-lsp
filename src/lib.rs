@@ -18,6 +18,7 @@ pub mod model;
 pub mod record;
 pub mod server;
 pub mod template;
+pub mod uses;
 
 pub mod csv;
 mod js;

@@ -8,16 +8,17 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
 
-use lasso::Spur;
 use rayon::prelude::*;
 use tower_lsp_server::ls_types::{CallHierarchyIncomingCall, CallHierarchyItem, Location, SymbolKind};
 
 use crate::backend::{Backend, CallHierarchyData};
 use crate::call_graph::CallableId;
 use crate::index::{ModuleName, RecordId};
-use crate::model::ModelName;
+use crate::model::{BASE_MODEL, ModelName};
 use crate::prelude::*;
+use crate::uses::{in_comment, reads_as_name};
 
 use super::{PyCompletions, ThisModel, top_level_stmt};
 
@@ -29,19 +30,11 @@ impl Backend {
 	/// friends, domains, `@api.depends` paths, `compute=`, `related=`, `create`/`write` values.
 	pub fn property_references(&self, path: &Path, model: &str, prop: &str) -> anyhow::Result<Option<Vec<Location>>> {
 		let model_key: ModelName = some!(_G(model)).into();
-		let mut locations: Vec<Location> = {
-			// The guard must be gone before scanning: resolving types populates models too.
-			let entry = some!(self.index.models.populate_properties(model_key, &[]));
-			let field = (entry.fields.as_ref())
-				.and_then(|fields| fields.get(&_G(prop)?))
-				.map(|field| vec![field.location.deref().clone().into()]);
-			let method = (entry.methods.as_ref())
-				.and_then(|methods| methods.get(&_G(prop)?))
-				.map(|method| method.locations.iter().map(|loc| loc.deref().clone().into()).collect());
-			some!(field.or(method))
-		};
-		let mut uses = (self.property_uses(model_key, prop).into_iter())
+		let mut locations = some!(self.property_definitions(model_key, prop));
+		let mut uses = (self.property_uses(model_key, prop, &Search::default()).0.into_iter())
+			.filter(|use_| use_.belongs == Belongs::Symbol)
 			.map(|use_| use_.location)
+			.filter(|use_| !(locations.iter()).any(|definition| defines(definition, use_)))
 			.collect::<Vec<_>>();
 		sort_locations(&mut uses);
 		uses.dedup();
@@ -50,13 +43,27 @@ impl Backend {
 		Ok(Some(locations))
 	}
 
+	/// Where the field or method `prop` of `model` is defined.
+	pub(crate) fn property_definitions(&self, model: ModelName, prop: &str) -> Option<Vec<Location>> {
+		let entry = self.index.models.populate_properties(model, &[])?;
+		let field = (entry.fields.as_ref())
+			.and_then(|fields| fields.get(&_G(prop)?))
+			.map(|field| vec![field.location.deref().clone().into()]);
+		let method = (entry.methods.as_ref())
+			.and_then(|methods| methods.get(&_G(prop)?))
+			.map(|method| method.locations.iter().map(|loc| loc.deref().clone().into()).collect());
+		field.or(method)
+	}
+
 	/// The methods and functions calling the method `method` of `model`, for
 	/// `callHierarchy/incomingCalls`.
 	pub fn method_incoming_calls(&self, model: &str, method: &str) -> Option<Vec<CallHierarchyIncomingCall>> {
 		let model_key: ModelName = _G(model)?.into();
 		let mut calls: Vec<CallHierarchyIncomingCall> = vec![];
-		for use_ in self.property_uses(model_key, method) {
-			let Some(caller) = use_.caller else { continue };
+		for use_ in self.property_uses(model_key, method, &Search::default()).0 {
+			let Some(caller) = use_.caller.filter(|_| use_.belongs == Belongs::Symbol) else {
+				continue;
+			};
 			let range = use_.location.range;
 			match calls.iter_mut().find(|call| call.from == caller) {
 				Some(call) => call.from_ranges.push(range),
@@ -69,31 +76,116 @@ impl Backend {
 		Some(calls)
 	}
 
-	/// Every use of `prop` of `model` in the Python files that can see `model`.
-	fn property_uses(&self, model: ModelName, prop: &str) -> Vec<PropertyUse> {
+	/// Every use of `prop` of `model` in the files that can see `model`, and in the folders of
+	/// `search` every other place holding that name. Also how many files were not read in time.
+	pub(crate) fn property_uses(&self, model: ModelName, prop: &str, search: &Search) -> (Vec<PropertyUse>, usize) {
 		let owners = self.property_owners(model, prop);
 		let family = (owners.iter())
 			.flat_map(|&owner| self.model_family(owner))
 			.collect::<HashSet<_>>();
-		let files = (owners.iter())
-			.flat_map(|&owner| self.sources_seeing(self.module_of_model(owner), &["py", "xml"]))
-			.collect::<HashSet<_>>();
-		scan(&files.into_iter().collect::<Vec<_>>(), |file| {
+		let files = self.files_seeing(&owners, search);
+		search.scan(&files, |file| {
 			let Some(contents) = self.source_text(file) else {
 				return vec![];
 			};
 			if !contents.contains(prop) {
 				return vec![];
 			}
-			if file.extension().is_some_and(|ext| ext == "xml") {
-				self.xml_property_uses_in(file, &contents, &family, prop)
-			} else {
-				self.property_uses_in(file, &contents, &family, prop)
+			let mut uses = match file.extension().and_then(|ext| ext.to_str()) {
+				Some("py") => self.property_uses_in(file, &contents, &family, prop),
+				Some("xml") => self.xml_property_uses_in(file, &contents, &family, prop),
+				Some("csv") => self.csv_property_uses_in(file, &contents, &family, prop),
+				_ => names_outside_comments(file, &contents, prop),
+			};
+			if !search.covers(file) {
+				uses.retain(|use_| use_.belongs == Belongs::Symbol);
 			}
+			uses
 		})
 	}
 
-	/// Uses of `prop` on one of `family` in a Python file.
+	/// The columns of a data file named after its model.
+	fn csv_property_uses_in(
+		&self,
+		file: &Path,
+		contents: &str,
+		family: &HashSet<ModelName>,
+		prop: &str,
+	) -> Vec<PropertyUse> {
+		let header = contents.lines().next().unwrap_or_default();
+		let model = (file.file_stem().and_then(|stem| _G(stem.to_str()?))).map(ModelName::from);
+		let mut uses = names_outside_comments(file, header, prop);
+		for use_ in &mut uses {
+			use_.belongs = self.belongs(model, family, prop);
+		}
+		uses
+	}
+
+	/// Whose `prop` it is that is used on a value of `model`.
+	pub(crate) fn belongs(&self, model: Option<ModelName>, family: &HashSet<ModelName>, prop: &str) -> Belongs {
+		match model {
+			Some(model) if family.contains(&model) => Belongs::Symbol,
+			// a model without one says that its type was not inferred right
+			Some(model) if self.has_property(model, prop) => Belongs::Model(model),
+			_ => Belongs::Unknown,
+		}
+	}
+
+	/// Whether a class of `model` itself defines `prop`, rather than one it inherits from.
+	fn declares_property(&self, model: ModelName, prop: &str) -> bool {
+		let classes = match self.index.models.get(&model) {
+			Some(entry) => (entry.base.iter().chain(&entry.descendants))
+				.map(|class| class.0.clone())
+				.collect::<Vec<_>>(),
+			None => return false,
+		};
+		let definitions = self.property_definitions(model, prop).unwrap_or_default();
+		(classes.into_iter()).map(Location::from).any(|class| {
+			(definitions.iter()).any(|it| {
+				it.uri == class.uri && class.range.start <= it.range.start && it.range.start <= class.range.end
+			})
+		})
+	}
+
+	fn has_property(&self, model: ModelName, prop: &str) -> bool {
+		let Some(prop) = _G(prop) else { return false };
+		(self.index.models.populate_properties(model, &[])).is_some_and(|entry| {
+			(entry.fields.as_ref()).is_some_and(|fields| fields.contains_key(&prop))
+				|| (entry.methods.as_ref()).is_some_and(|methods| methods.contains_key(&prop))
+		})
+	}
+
+	/// The files that can refer to what one of `owners` has, those of [`Search::first`] first.
+	pub(crate) fn files_seeing(&self, owners: &[ModelName], search: &Search) -> Vec<PathBuf> {
+		let modules = (owners.iter())
+			.map(|&owner| self.module_of_model(owner))
+			.collect::<HashSet<_>>();
+		let mut files = (search.files().into_iter())
+			.filter(|file| {
+				let Some(module) = self.index.find_module_of(file) else {
+					return true;
+				};
+				(modules.iter()).any(|owner| owner.is_none_or(|owner| self.sees(module, owner)))
+			})
+			.collect::<Vec<_>>();
+		let mut seen = files.iter().cloned().collect::<HashSet<_>>();
+		for module in modules {
+			for file in self.sources_seeing(module, &["py", "xml"]) {
+				if !seen.contains(&file) {
+					seen.insert(file.clone());
+					files.push(file);
+				}
+			}
+		}
+		files
+	}
+
+	/// Whether `module` is, or depends on, `other`.
+	fn sees(&self, module: ModuleName, other: ModuleName) -> bool {
+		module == other || self.index.resolve_transitive_dependencies(module).contains(&other)
+	}
+
+	/// Uses of `prop` on one of `family` in a Python file, and its other places in the file.
 	fn property_uses_in(
 		&self,
 		file: &Path,
@@ -113,9 +205,9 @@ impl Backend {
 			uri: uri.clone(),
 			range: rope_conv(range.map_unit(ByteOffset), rope.slice(..)),
 		};
-		let in_family = |model: Spur| family.contains(&ModelName::from(model));
 		let current_path = self.index.path_symbol(file);
 		let mut uses = vec![];
+		let mut seen = HashSet::new();
 
 		// self.prop, record.prop()
 		for node in PreTravel::new(root) {
@@ -134,15 +226,15 @@ impl Backend {
 			let Some(top) = top_level_stmt(root, object.end_byte()) else {
 				continue;
 			};
-			let model = (self.index).model_of_range(top, object.byte_range().map_unit(ByteOffset), contents, current_path);
-			if !model.is_some_and(|model| in_family(model.into())) {
-				continue;
-			}
+			let model =
+				(self.index).model_of_range(top, object.byte_range().map_unit(ByteOffset), contents, current_path);
+			seen.insert(attribute.start_byte());
 			let called = (node.parent())
 				.is_some_and(|call| call.kind() == "call" && call.child_by_field_name("function") == Some(node));
 			uses.push(PropertyUse {
 				location: location(attribute.byte_range()),
 				caller: called.then(|| caller_of(node, &uri, file, contents, &rope)).flatten(),
+				belongs: self.belongs(model, family, prop),
 			});
 		}
 
@@ -151,7 +243,6 @@ impl Backend {
 		let mut cursor = tree_sitter::QueryCursor::new();
 		let mut this_model = ThisModel::default();
 		let mut matches = cursor.matches(query, root, contents.as_bytes());
-		let mut seen = HashSet::new();
 		while let Some(match_) = matches.next() {
 			for capture in match_.captures {
 				let scope = match PyCompletions::from(capture.index) {
@@ -178,7 +269,22 @@ impl Backend {
 					}
 					_ => continue,
 				};
-				for start in names_in(contents, scope, prop) {
+				let names = names_in(contents, scope, prop);
+				// `unknown.write({"prop": ..})` is taken for one of this model, which helps
+				// completion but is only a guess
+				let guessed = !names.is_empty()
+					&& (match_.nodes_for_capture_index(PyCompletions::MappedTarget as _).next()).is_some_and(
+						|target| {
+							let range = target.byte_range().map_unit(ByteOffset);
+							(top_level_stmt(root, target.end_byte()))
+								.and_then(|top| self.index.model_of_range(top, range, contents, current_path))
+								.is_none()
+						},
+					);
+				if guessed {
+					continue;
+				}
+				for start in names {
 					if seen.contains(&start) {
 						continue;
 					}
@@ -187,15 +293,36 @@ impl Backend {
 					else {
 						continue;
 					};
-					if needle == prop && in_family(model) {
+					let belongs = self.belongs(Some(model.into()), family, prop);
+					if needle == prop && belongs != Belongs::Unknown {
 						seen.insert(start);
 						uses.push(PropertyUse {
 							location: location(start..start + prop.len()),
 							caller: None,
+							belongs,
 						});
 					}
 				}
 			}
+		}
+
+		for start in names_in(contents, 0..contents.len(), prop) {
+			if seen.contains(&start) {
+				continue;
+			}
+			let belongs = match name_in_python(root, contents, start, prop) {
+				PythonName::Nothing => continue,
+				PythonName::Unknown => Belongs::Unknown,
+				PythonName::DefinedOn(models) => (models.iter())
+					.map(|model| self.belongs(_G(model).map(Into::into), family, prop))
+					.max_by_key(|belongs| *belongs == Belongs::Symbol)
+					.unwrap_or(Belongs::Unknown),
+			};
+			uses.push(PropertyUse {
+				location: location(start..start + prop.len()),
+				caller: None,
+				belongs,
+			});
 		}
 		uses
 	}
@@ -226,18 +353,21 @@ impl Backend {
 	}
 
 	/// The module defining `model` (with `_name`), if known.
-	fn module_of_model(&self, model: ModelName) -> Option<ModuleName> {
+	pub(crate) fn module_of_model(&self, model: ModelName) -> Option<ModuleName> {
 		let path = self.index.models.get(&model)?.base.as_ref()?.0.path.to_path();
 		self.index.find_module_of(&path)
 	}
 
 	/// `model` and the models it inherits from, directly or not, that have `prop` too: the same
 	/// field or method is reached through each of them and the models inheriting from them.
-	fn property_owners(&self, model: ModelName, prop: &str) -> Vec<ModelName> {
-		let Some(prop) = _G(prop) else {
-			return vec![model];
-		};
+	///
+	/// Only `model` itself if it declares its own: what a sibling is used with does not reach that.
+	/// So too for what every model has from `base`, like `write`.
+	pub(crate) fn property_owners(&self, model: ModelName, prop: &str) -> Vec<ModelName> {
 		let mut owners = vec![model];
+		if self.has_property(_I(BASE_MODEL).into(), prop) || self.declares_property(model, prop) {
+			return owners;
+		}
 		let mut queue = vec![model];
 		let mut seen = HashSet::from([model]);
 		while let Some(current) = queue.pop() {
@@ -249,18 +379,7 @@ impl Backend {
 					continue;
 				}
 				queue.push(ancestor);
-				let has_prop = self
-					.index
-					.models
-					.populate_properties(ancestor, &[])
-					.is_some_and(|entry| {
-						entry.fields.as_ref().is_some_and(|fields| fields.contains_key(&prop))
-							|| entry
-								.methods
-								.as_ref()
-								.is_some_and(|methods| methods.contains_key(&prop))
-					});
-				if has_prop {
+				if self.has_property(ancestor, prop) {
 					owners.push(ancestor);
 				}
 			}
@@ -390,7 +509,7 @@ impl Backend {
 	}
 
 	/// The text of `file`, as the editor has it if it is open.
-	fn source_text(&self, file: &Path) -> Option<String> {
+	pub(crate) fn source_text(&self, file: &Path) -> Option<String> {
 		if let Some(document) = file.to_str().and_then(|key| self.documents.get(key)) {
 			return Some(String::from(&document.rope));
 		}
@@ -407,6 +526,10 @@ impl Backend {
 /// Recursively collects the files with one of `extensions` below `dir`, leaving out what the
 /// index leaves out too (vendored code, migrations) and hidden directories.
 fn collect_sources(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
+	collect_sources_except(dir, extensions, &["node_modules", "migrations", "upgrades", "lib"], out);
+}
+
+fn collect_sources_except(dir: &Path, extensions: &[&str], left_out: &[&str], out: &mut Vec<PathBuf>) {
 	let Ok(entries) = std::fs::read_dir(dir) else {
 		return;
 	};
@@ -416,8 +539,8 @@ fn collect_sources(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
 		let name = entry.file_name();
 		let name = name.to_string_lossy();
 		if kind.is_dir() {
-			if !(name.starts_with('.') || matches!(&*name, "node_modules" | "migrations" | "upgrades" | "lib")) {
-				collect_sources(&path, extensions, out);
+			if !(name.starts_with('.') || left_out.contains(&&*name)) {
+				collect_sources_except(&path, extensions, left_out, out);
 			}
 		} else if (path.extension().and_then(|ext| ext.to_str())).is_some_and(|ext| extensions.contains(&ext)) {
 			out.push(path);
@@ -425,7 +548,13 @@ fn collect_sources(dir: &Path, extensions: &[&str], out: &mut Vec<PathBuf>) {
 	}
 }
 
-fn sort_locations(locations: &mut [Location]) {
+/// Whether `place` is the name in `definition`, which starts at `def` for a method.
+pub(crate) fn defines(definition: &Location, place: &Location) -> bool {
+	let (start, name) = (definition.range.start, place.range.start);
+	definition.uri == place.uri && start.line == name.line && start.character <= name.character
+}
+
+pub(crate) fn sort_locations(locations: &mut [Location]) {
 	locations.sort_by(|a, b| {
 		(a.uri.as_str(), a.range.start.line, a.range.start.character).cmp(&(
 			b.uri.as_str(),
@@ -438,19 +567,34 @@ fn sort_locations(locations: &mut [Location]) {
 /// Runs `f` on each of `files` on threads of its own rather than rayon's. Resolving types may
 /// populate a model, which holds the model while it waits on rayon; a rayon worker waiting there
 /// can be handed another file, and block forever on the model its own thread holds.
-fn scan<T: Send>(files: &[PathBuf], f: impl Fn(&Path) -> Vec<T> + Sync) -> Vec<T> {
+///
+/// Stops at `until`, and says how many files were not read by then.
+fn scan<T: Send>(files: &[PathBuf], until: Option<Instant>, f: impl Fn(&Path) -> Vec<T> + Sync) -> (Vec<T>, usize) {
 	let next = std::sync::atomic::AtomicUsize::new(0);
 	let threads = std::thread::available_parallelism()
 		.map_or(4, |n| n.get())
 		.min(files.len())
 		.max(1);
-	std::thread::scope(|scope| {
+	let read = std::sync::atomic::AtomicUsize::new(0);
+	let failed = std::sync::Mutex::new(vec![]);
+	// One file failing must not cost what was found in the others.
+	let try_file = |file: &Path| {
+		let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(file))).ok()?;
+		read.fetch_add(1, Relaxed);
+		Some(found)
+	};
+	let mut found: Vec<T> = std::thread::scope(|scope| {
 		let workers = (0..threads)
 			.map(|_| {
 				scope.spawn(|| {
 					let mut found = vec![];
-					while let Some(file) = files.get(next.fetch_add(1, Relaxed)) {
-						found.extend(f(file));
+					while until.is_none_or(|until| Instant::now() < until)
+						&& let Some(file) = files.get(next.fetch_add(1, Relaxed))
+					{
+						match try_file(file) {
+							Some(uses) => found.extend(uses),
+							None => failed.lock().unwrap().push(file),
+						}
 					}
 					found
 				})
@@ -459,7 +603,140 @@ fn scan<T: Send>(files: &[PathBuf], f: impl Fn(&Path) -> Vec<T> + Sync) -> Vec<T
 		(workers.into_iter())
 			.flat_map(|worker| worker.join().unwrap_or_default())
 			.collect()
-	})
+	});
+	// what failed may only have waited too long for a model another thread was busy with
+	for file in failed.into_inner().unwrap() {
+		warn!("reading {} again", file.display());
+		found.extend(try_file(file).into_iter().flatten());
+	}
+	(found, files.len() - read.load(Relaxed))
+}
+
+/// Which files are read, and until when.
+#[derive(Default)]
+pub(crate) struct Search {
+	/// Folders read first, listing every place that holds the name.
+	pub first: Vec<PathBuf>,
+	pub until: Option<Instant>,
+}
+
+impl Search {
+	pub(crate) fn covers(&self, file: &Path) -> bool {
+		self.first.iter().any(|folder| file.starts_with(folder))
+	}
+
+	/// The files of [`first`](Self::first), migration scripts included.
+	pub(crate) fn files(&self) -> Vec<PathBuf> {
+		let mut files = vec![];
+		for folder in &self.first {
+			collect_sources_except(
+				folder,
+				&["py", "xml", "js", "csv"],
+				&["node_modules", "lib", "i18n"],
+				&mut files,
+			);
+		}
+		files.sort();
+		files.dedup();
+		files
+	}
+
+	pub(crate) fn scan<T: Send>(&self, files: &[PathBuf], f: impl Fn(&Path) -> Vec<T> + Sync) -> (Vec<T>, usize) {
+		scan(files, self.until, f)
+	}
+}
+
+/// What a place that holds the name of a field or method is, if not an attribute whose value has
+/// a known model.
+enum PythonName<'a> {
+	/// A local variable, a comment, a word in a text.
+	Nothing,
+	Unknown,
+	/// Its definition in a class of these models.
+	DefinedOn(Vec<&'a str>),
+}
+
+/// What a name in the body of `class` is. One that is no model may stand for one, as the schema of
+/// an API does.
+fn on_class<'a>(class: Node<'_>, contents: &'a str) -> PythonName<'a> {
+	match class_models(class, contents) {
+		models if models.is_empty() => PythonName::Unknown,
+		models => PythonName::DefinedOn(models),
+	}
+}
+
+fn name_in_python<'a>(root: Node<'_>, contents: &'a str, start: usize, name: &str) -> PythonName<'a> {
+	let Some(node) = root.descendant_for_byte_range(start, start + name.len()) else {
+		return PythonName::Nothing;
+	};
+	let Some(parent) = node.parent() else {
+		return PythonName::Nothing;
+	};
+	let is = |field: &str| parent.child_by_field_name(field) == Some(node);
+	match (node.kind(), parent.kind()) {
+		("comment", _) => PythonName::Nothing,
+		("identifier", "attribute") if is("attribute") => PythonName::Unknown,
+		("identifier", "keyword_argument") if is("name") => PythonName::Unknown,
+		("identifier", "function_definition" | "assignment") if is("name") || is("left") => {
+			let mut block = parent.parent();
+			while let Some(outer) = block
+				&& matches!(outer.kind(), "decorated_definition" | "expression_statement")
+			{
+				block = outer.parent();
+			}
+			match block.and_then(|block| block.parent()) {
+				Some(class) if class.kind() == "class_definition" => on_class(class, contents),
+				_ => PythonName::Nothing,
+			}
+		}
+		// compute=_compute_total, in the body of the class: a method, not a variable
+		("identifier", _) => {
+			let mut outer = Some(parent);
+			while let Some(current) = outer
+				&& !matches!(current.kind(), "class_definition" | "function_definition" | "lambda")
+			{
+				outer = current.parent();
+			}
+			match outer {
+				Some(class) if class.kind() == "class_definition" => on_class(class, contents),
+				_ => PythonName::Nothing,
+			}
+		}
+		_ => {
+			let mut string = Some(node);
+			while let Some(outer) = string
+				&& outer.kind() != "string"
+			{
+				string = outer.parent();
+			}
+			let docstring = (string.and_then(|string| string.parent()))
+				.is_some_and(|outer| matches!(outer.kind(), "expression_statement" | "module" | "block"));
+			if docstring || !reads_as_name(contents, start, name) {
+				PythonName::Nothing
+			} else {
+				PythonName::Unknown
+			}
+		}
+	}
+}
+
+/// The places holding `name` in a file whose names are not resolved.
+fn names_outside_comments(file: &Path, contents: &str, name: &str) -> Vec<PropertyUse> {
+	let Some(uri) = Uri::from_file_path(file) else {
+		return vec![];
+	};
+	let rope = Rope::from_str(contents);
+	(names_in(contents, 0..contents.len(), name).into_iter())
+		.filter(|&start| reads_as_name(contents, start, name) && !in_comment(file, contents, start))
+		.map(|start| PropertyUse {
+			location: Location {
+				uri: uri.clone(),
+				range: rope_conv((start..start + name.len()).map_unit(ByteOffset), rope.slice(..)),
+			},
+			caller: None,
+			belongs: Belongs::Unknown,
+		})
+		.collect()
 }
 
 /// `xml_id` with its module, `current_module` if it has none.
@@ -471,10 +748,22 @@ pub(crate) fn qualify_xml_id(xml_id: &str, current_module: Option<ModuleName>) -
 	}
 }
 
-/// A use of a field or method; `caller` is set on calls of a method.
+/// Whose field or method a place names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Belongs {
+	/// The one asked for.
+	Symbol,
+	/// That of a model that has one too.
+	Model(ModelName),
+	/// What it is used on is not known.
+	Unknown,
+}
+
+/// A place naming a field or method; `caller` is set on calls of a method.
 pub(crate) struct PropertyUse {
 	pub location: Location,
 	pub caller: Option<CallHierarchyItem>,
+	pub belongs: Belongs,
 }
 
 /// The start of each `name` in `scope` of `contents` that is a whole name, as in a field path.

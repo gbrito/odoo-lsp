@@ -135,6 +135,8 @@ pub struct Index {
 	/// Cache for transitive dependencies to avoid recalculation
 	#[default(_code = "DashMap::with_shard_amount(4)")]
 	pub(crate) transitive_deps_cache: DashMap<ModuleName, HashSet<ModuleName>>,
+	/// How often [`transitive_deps_cache`](Self::transitive_deps_cache) has been cleared.
+	pub(crate) transitive_deps_age: std::sync::atomic::AtomicUsize,
 	#[default(_code = "Cache::new(64)")]
 	pub(crate) ast_cache: Cache<PathBuf, Arc<AstCacheItem>>,
 	/// Types of what classes that are no models keep on `self`, by a hash of the class
@@ -225,7 +227,7 @@ impl Index {
 		self.unloaded_module_extends.clear();
 		self.js_indexed.clear();
 		self.unloaded_auto_install.clear();
-		self.transitive_deps_cache.clear();
+		self.forget_transitive_dependencies();
 		self.ast_cache.invalidate_all();
 		self.class_types.invalidate_all();
 		self.call_graph.clear();
@@ -345,7 +347,7 @@ impl Index {
 		self.add_implicit_base_dependencies();
 
 		// Clear transitive dependencies cache since modules have been added/modified
-		self.transitive_deps_cache.clear();
+		self.forget_transitive_dependencies();
 
 		// After adding all modules in the root, check for auto_install modules with unsatisfied dependencies
 		// We pass an empty set because no modules are loaded yet, this will identify all auto_install
@@ -392,6 +394,10 @@ impl Index {
 
 		self.load_module(module_name).await
 	}
+	fn forget_transitive_dependencies(&self) {
+		self.transitive_deps_age.fetch_add(1, Relaxed);
+		self.transitive_deps_cache.clear();
+	}
 	/// Resolve all transitive dependencies for a module
 	pub fn resolve_transitive_dependencies(&self, module: ModuleName) -> HashSet<ModuleName> {
 		// Check cache first
@@ -399,6 +405,7 @@ impl Index {
 			return cached.clone();
 		}
 
+		let age = self.transitive_deps_age.load(Relaxed);
 		let mut dependencies = HashSet::new();
 		let mut stack = vec![module];
 
@@ -422,8 +429,11 @@ impl Index {
 			}
 		}
 
-		// Cache the result
+		// Cache the result, unless modules were added while it was gathered: it may lack them.
 		self.transitive_deps_cache.insert(module, dependencies.clone());
+		if self.transitive_deps_age.load(Relaxed) != age {
+			self.transitive_deps_cache.remove(&module);
+		}
 
 		dependencies
 	}
@@ -917,7 +927,7 @@ impl Index {
 			}
 		}
 	}
-	async fn load_module(&self, module_name: ModuleName) -> Option<()> {
+	pub(crate) async fn load_module(&self, module_name: ModuleName) -> Option<()> {
 		let already_claimed = {
 			let root = self.find_root_from_module(module_name)?;
 			let root = self.roots.get(&root)?;

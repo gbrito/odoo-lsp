@@ -1568,6 +1568,7 @@ dependencies = [
  "odoo-lsp",
  "pretty_assertions",
  "rstest",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tower",

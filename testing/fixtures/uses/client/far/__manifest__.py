@@ -1,0 +1,1 @@
+{"name": "far", "depends": ["base"]}

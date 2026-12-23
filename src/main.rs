@@ -136,6 +136,7 @@ fn main() {
 				Ok(Interner::report_usage())
 			})
 			.custom_method("odoo-lsp/inspect-type", Backend::debug_inspect_type)
+			.custom_method("odoo-lsp/uses", Backend::uses)
 			.finish();
 
 		let service = tower::ServiceBuilder::new()

@@ -821,7 +821,10 @@ fn test_xpath_fields_follow_the_steps() {
 			.map(|field| format!("{}{}", field.name, if field.last { "$" } else { "" }))
 			.collect::<Vec<_>>()
 	};
-	assert_eq!(fields("//field[@name='line_ids']/list/field[@name=\"qty\"]"), ["line_ids", "qty$"]);
+	assert_eq!(
+		fields("//field[@name='line_ids']/list/field[@name=\"qty\"]"),
+		["line_ids", "qty$"]
+	);
 	assert_eq!(fields("//field[@name='line_ids']/form//group[2]"), ["line_ids"]);
 	// back out of the field, or next to it
 	assert_eq!(fields("//field[@name='line_ids']/.."), [""; 0]);

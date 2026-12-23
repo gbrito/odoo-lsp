@@ -15,6 +15,7 @@ use crate::prelude::*;
 use crate::analyze::{Type, type_cache};
 use crate::index::{_G, _I, _R, PathSymbol, index_models_with_config_parameters};
 use crate::model::{ModelName, ModelType};
+use crate::uses::{SymbolAt, located};
 use crate::xml::determine_csv_xmlid_subgroup;
 use crate::{backend::Backend, backend::Text};
 
@@ -23,7 +24,7 @@ use std::collections::HashMap;
 mod completions;
 mod diagnostics;
 mod inlay_hints;
-mod references;
+pub(crate) mod references;
 pub(crate) use references::{PropertyUse, names_in, qualify_xml_id};
 mod semantic_tokens;
 mod symbols;
@@ -585,9 +586,12 @@ impl Backend {
 		let model;
 		if let Some(local_model) = match_.nodes_for_capture_index(PyCompletions::MappedTarget as _).next() {
 			// Try to resolve the model from the target expression
-			if let Some(model_) =
-				(self.index).model_of_range(root, local_model.byte_range().map_unit(ByteOffset), contents, current_path)
-			{
+			if let Some(model_) = (self.index).model_of_range(
+				root,
+				local_model.byte_range().map_unit(ByteOffset),
+				contents,
+				current_path,
+			) {
 				model = _R(model_);
 			} else if let Some(this_model) = &this_model {
 				// Fall back to this_model if we can't resolve the target
@@ -659,14 +663,32 @@ impl Backend {
 		match PyCompletions::from(capture.index)? {
 			PyCompletions::Mapped => {
 				if range.contains_end(offset) {
-					let mapped =
-						self.gather_mapped(current_path, root, match_, Some(offset), range, this_model, contents, false, None)?;
+					let mapped = self.gather_mapped(
+						current_path,
+						root,
+						match_,
+						Some(offset),
+						range,
+						this_model,
+						contents,
+						false,
+						None,
+					)?;
 					resolve(mapped)
 				} else if let Some(cmdlist) = capture.node.python_next_named_sibling()
 					&& Backend::is_commandlist(cmdlist, offset)
 				{
-					let (needle, _, model) =
-						self.gather_commandlist(current_path, cmdlist, root, match_, offset, range, this_model, contents, false)?;
+					let (needle, _, model) = self.gather_commandlist(
+						current_path,
+						cmdlist,
+						root,
+						match_,
+						offset,
+						range,
+						this_model,
+						contents,
+						false,
+					)?;
 					Some((needle.to_string(), model))
 				} else {
 					None
@@ -686,7 +708,8 @@ impl Backend {
 						} else {
 							this_model
 						};
-						let mapped = self.gather_mapped(current_path, 
+						let mapped = self.gather_mapped(
+							current_path,
 							root,
 							match_,
 							Some(offset),
@@ -736,7 +759,8 @@ impl Backend {
 							}
 						};
 						// same as PyCompletions::Mapped, but resolved against the comodel
-						let mapped = self.gather_mapped(current_path, 
+						let mapped = self.gather_mapped(
+							current_path,
 							root,
 							match_,
 							Some(offset),
@@ -833,9 +857,15 @@ impl Backend {
 						}
 					}
 					Some(PyCompletions::Mapped) => {
-						if let Some((needle, model)) =
-							self.property_at(current_path, root_node, match_, capture, offset, this_model.inner, &contents)
-						{
+						if let Some((needle, model)) = self.property_at(
+							current_path,
+							root_node,
+							match_,
+							capture,
+							offset,
+							this_model.inner,
+							&contents,
+						) {
 							return self.index.jump_def_property_name(&needle, _R(model));
 						}
 					}
@@ -858,7 +888,8 @@ impl Backend {
 								return self.index.jump_def_model(&slice);
 							}
 							Ok(FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName | FD::Domain) => {
-								let (needle, model) = some!(self.property_at(current_path, 
+								let (needle, model) = some!(self.property_at(
+									current_path,
 									root_node,
 									match_,
 									capture,
@@ -1175,8 +1206,22 @@ impl Backend {
 		params: ReferenceParams,
 		rope: RopeSlice<'_>,
 	) -> anyhow::Result<Option<Vec<Location>>> {
-		let ByteOffset(offset) = rope_conv(params.text_document_position.position, rope);
-		let uri = &params.text_document_position.text_document.uri;
+		let TextDocumentPositionParams {
+			text_document: TextDocumentIdentifier { uri },
+			position,
+		} = &params.text_document_position;
+		let symbol = self.python_symbol_at(uri, *position, rope)?;
+		self.symbol_references(&uri_to_path(uri)?, symbol)
+	}
+
+	/// What is named at `position`, as far as its uses can be listed.
+	pub(crate) fn python_symbol_at(
+		&self,
+		uri: &Uri,
+		position: Position,
+		rope: RopeSlice<'_>,
+	) -> anyhow::Result<Option<SymbolAt>> {
+		let ByteOffset(offset) = rope_conv(position, rope);
 		let file_path = uri_to_path(uri)?;
 		let current_path = self.index.path_symbol(&file_path);
 		let file_path_str = file_path.to_str().unwrap();
@@ -1188,8 +1233,8 @@ impl Backend {
 		let query = PyCompletions::query();
 		let contents = Cow::from(rope);
 		let mut cursor = tree_sitter::QueryCursor::new();
-		let path = some!(params.text_document_position.text_document.uri.to_file_path());
-		let current_module = self.index.find_module_of(&path);
+		let path = &file_path;
+		let current_module = self.index.find_module_of(path);
 		let mut this_model = ThisModel::default();
 
 		let mut matches = cursor.matches(query, ast.root_node(), contents.as_bytes());
@@ -1210,7 +1255,7 @@ impl Backend {
 							determine_csv_xmlid_subgroup(&mut ref_, (slice, range.clone()), offset);
 							(slice, _) = some!(ref_);
 						}
-						return self.xml_id_references(&path, slice, current_module);
+						return located(self.xml_id_references(path, slice, current_module));
 					}
 					Some(PyCompletions::Model) => {
 						let range = capture.node.byte_range();
@@ -1224,7 +1269,7 @@ impl Backend {
 							let slice = ok!(rope.try_slice(range.clone()));
 							let slice = Cow::from(slice);
 							let slice = some!(_G(slice));
-							return self.model_references(&path, &slice.into());
+							return Ok(Some(SymbolAt::Model(slice.into())));
 						} else if range.end < offset
 							&& match_
 								.nodes_for_capture_index(PyCompletions::FieldType as _)
@@ -1251,10 +1296,11 @@ impl Backend {
 								let slice = ok!(rope.try_slice(range.clone()));
 								let slice = Cow::from(slice);
 								let slice = some!(_G(slice));
-								return self.model_references(&path, &slice.into());
+								return Ok(Some(SymbolAt::Model(slice.into())));
 							}
 							Ok(FD::Compute | FD::Search | FD::Inverse | FD::Related | FD::InverseName | FD::Domain) => {
-								let (needle, model) = some!(self.property_at(current_path, 
+								let (needle, model) = some!(self.property_at(
+									current_path,
 									root_node,
 									match_,
 									capture,
@@ -1262,7 +1308,7 @@ impl Backend {
 									this_model.inner,
 									&contents
 								));
-								return self.property_references(&path, _R(model), &needle);
+								return Ok(Some(SymbolAt::property(_R(model), &needle)));
 							}
 							Ok(FD::Groups) => {
 								let range = desc_value.byte_range().shrink(1);
@@ -1270,12 +1316,12 @@ impl Backend {
 								let mut ref_ = None;
 								determine_csv_xmlid_subgroup(&mut ref_, (&value, range), offset);
 								let (needle, _) = some!(ref_);
-								return self.xml_id_references(&path, needle, current_module);
+								return located(self.xml_id_references(path, needle, current_module));
 							}
 							Ok(FD::ConfigParameter) => {
 								let range = desc_value.byte_range().shrink(1);
 								let slice = Cow::from(ok!(rope.try_slice(range)));
-								return self.index.config_parameter_references(&slice);
+								return located(self.index.config_parameter_references(&slice));
 							}
 							Ok(FD::Definition) | Err(_) => {}
 						}
@@ -1285,13 +1331,19 @@ impl Backend {
 					Some(PyCompletions::ConfigParameter) if range.contains(&offset) => {
 						let range = range.shrink(1);
 						let slice = Cow::from(ok!(rope.try_slice(range)));
-						return self.index.config_parameter_references(&slice);
+						return located(self.index.config_parameter_references(&slice));
 					}
 					Some(PyCompletions::Mapped) => {
-						if let Some((needle, model)) =
-							self.property_at(current_path, root_node, match_, capture, offset, this_model.inner, &contents)
-						{
-							return self.property_references(&path, _R(model), &needle);
+						if let Some((needle, model)) = self.property_at(
+							current_path,
+							root_node,
+							match_,
+							capture,
+							offset,
+							this_model.inner,
+							&contents,
+						) {
+							return Ok(Some(SymbolAt::property(_R(model), &needle)));
 						}
 					}
 					Some(PyCompletions::Request)
@@ -1312,11 +1364,11 @@ impl Backend {
 
 		let root = some!(top_level_stmt(root_node, offset));
 		if let Some((model, prop, _)) = self.attribute_at_offset(offset, root, &contents, current_path) {
-			return self.property_references(&path, model, prop);
+			return Ok(Some(SymbolAt::property(model, prop)));
 		}
 		// the name of a field or method where it is defined
 		let (model, prop) = some!(self.property_defined_at(offset, root, &contents));
-		self.property_references(&path, &model, prop)
+		Ok(Some(SymbolAt::property(&model, prop)))
 	}
 
 	/// Prepares a rename operation by identifying the symbol at the cursor position.
@@ -1627,7 +1679,8 @@ impl Backend {
 					}
 					Some(PyCompletions::Mapped) => {
 						if range.contains(&offset) {
-							let mapped = some!(self.gather_mapped(current_path, 
+							let mapped = some!(self.gather_mapped(
+								current_path,
 								root,
 								match_,
 								Some(offset),
@@ -1653,7 +1706,8 @@ impl Backend {
 						} else if let Some(cmdlist) = python_next_named_sibling(capture.node)
 							&& Backend::is_commandlist(cmdlist, offset)
 						{
-							let (needle, range, model) = some!(self.gather_commandlist(current_path, 
+							let (needle, range, model) = some!(self.gather_commandlist(
+								current_path,
 								cmdlist,
 								root,
 								match_,
@@ -1716,7 +1770,8 @@ impl Backend {
 							} else {
 								this_model.inner
 							};
-							let mapped = some!(self.gather_mapped(current_path, 
+							let mapped = some!(self.gather_mapped(
+								current_path,
 								root,
 								match_,
 								Some(offset),
@@ -1917,9 +1972,12 @@ impl Backend {
 		};
 
 		let callee = some!(args.prev_named_sibling());
-		let Some((tid, _)) =
-			(self.index).type_of_range(ast.root_node(), callee.byte_range().map_unit(ByteOffset), &contents, current_path)
-		else {
+		let Some((tid, _)) = (self.index).type_of_range(
+			ast.root_node(),
+			callee.byte_range().map_unit(ByteOffset),
+			&contents,
+			current_path,
+		) else {
 			return Ok(None);
 		};
 		let Type::Method(model_key, method) = type_cache().resolve(tid) else {
@@ -2251,7 +2309,8 @@ impl Backend {
 			// Normal case - complete the field name
 			let Mapped {
 				needle, model, range, ..
-			} = self.gather_mapped(current_path, 
+			} = self.gather_mapped(
+				current_path,
 				root,
 				match_,
 				Some(offset),

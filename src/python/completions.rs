@@ -121,7 +121,9 @@ impl Backend {
 								let model = self.index.model_of_range(
 									root,
 									model.byte_range().map_unit(ByteOffset),
-									&contents, current_path)?;
+									&contents,
+									current_path,
+								)?;
 								Some(_R(model))
 							};
 							model_filter = model()
@@ -227,7 +229,9 @@ impl Backend {
 											&& let Some(model_) = self.index.model_of_range(
 												root,
 												target_node.byte_range().map_unit(ByteOffset),
-												&contents, current_path) {
+												&contents,
+												current_path,
+											) {
 											field_model = Some(model_);
 										}
 
@@ -320,7 +324,8 @@ impl Backend {
 									.resolve_subdomain_model_context(capture.node, offset, this_model.inner, &contents)
 									.or_else(|| this_model.inner.map(|s| s.to_string()));
 
-								return self.python_completions_for_prop(current_path, 
+								return self.python_completions_for_prop(
+									current_path,
 									root,
 									match_,
 									offset,
@@ -334,7 +339,8 @@ impl Backend {
 								);
 							} else if let Some(cmdlist) = python_next_named_sibling(capture.node)
 								&& Backend::is_commandlist(cmdlist, offset)
-								&& let Some((needle, range, model)) = self.gather_commandlist(current_path, 
+								&& let Some((needle, range, model)) = self.gather_commandlist(
+									current_path,
 									cmdlist,
 									root,
 									match_,
@@ -386,7 +392,8 @@ impl Backend {
 										} else {
 											(this_model.inner, None)
 										};
-										return self.python_completions_for_prop(current_path, 
+										return self.python_completions_for_prop(
+											current_path,
 											root,
 											match_,
 											offset,
@@ -607,7 +614,8 @@ impl Backend {
 					match context {
 						DomainCompletionContext::Field { model, node } => {
 							// Field completion - use existing logic
-							return self.python_completions_for_prop(current_path, 
+							return self.python_completions_for_prop(
+								current_path,
 								root,
 								match_,
 								offset,
@@ -826,9 +834,12 @@ impl Backend {
 						} else if current.kind() == "string"
 							&& parent.kind() == "subscript"
 							&& let Some(lhs) = parent.python_nth_named_child::<0>()
-							&& let Some((tid, _)) =
-								self.index
-									.type_of_range(root, dbg!(lhs).byte_range().map_unit(ByteOffset), &contents, current_path)
+							&& let Some((tid, _)) = self.index.type_of_range(
+								root,
+								dbg!(lhs).byte_range().map_unit(ByteOffset),
+								&contents,
+								current_path,
+							)
 							&& let Type::DictBag(dict) = type_cache().resolve(tid)
 						{
 							let mut items = MaxVec::new(completions_limit);
@@ -969,7 +980,8 @@ impl Backend {
 			model,
 			single_field,
 			range,
-		} = some!(self.gather_mapped(current_path, 
+		} = some!(self.gather_mapped(
+			current_path,
 			root,
 			match_,
 			Some(offset),

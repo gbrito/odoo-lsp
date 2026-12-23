@@ -450,6 +450,156 @@ async fn references_list_uses() {
 	_ = server.exit(());
 }
 
+/// `odoo-lsp/uses`, whose folders are the `client` one of the fixture.
+enum UsesRequest {}
+
+impl request::Request for UsesRequest {
+	type Params = serde_json::Value;
+	type Result = Option<serde_json::Value>;
+	const METHOD: &'static str = "odoo-lsp/uses";
+}
+
+async fn uses(server: &mut async_lsp::ServerSocket, root: &Path, uri: &Url, position: Position) -> serde_json::Value {
+	server
+		.request::<UsesRequest>(serde_json::json!({
+			"textDocument": {"uri": uri},
+			"position": position,
+			"first": [Url::from_file_path(root.join("client")).unwrap()],
+		}))
+		.await
+		.expect("uses failed")
+		.expect("nothing at this position")
+}
+
+/// The lines (counted from 1) listed under `key`, those of the client only.
+fn lines_of(root: &Path, uses: &serde_json::Value, key: &str) -> Vec<String> {
+	let locations: Vec<Location> = serde_json::from_value(uses[key].clone()).unwrap();
+	let mut lines = (locations.iter())
+		.filter_map(|location| {
+			let path = location.uri.to_file_path().unwrap();
+			let path = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+			(path.starts_with("client/")).then(|| format!("{path}:{}", location.range.start.line + 1))
+		})
+		.collect::<Vec<_>>();
+	lines.sort();
+	lines
+}
+
+/// Where `needle` is first found in `path`.
+fn position_of(path: &Path, needle: &str) -> Position {
+	let text = std::fs::read_to_string(path).unwrap();
+	let (line, column) = (text.lines().enumerate())
+		.find_map(|(line, text)| Some((line, text.find(needle)?)))
+		.unwrap_or_else(|| panic!("no {needle} in {}", path.display()));
+	Position {
+		line: line as u32,
+		character: column as u32,
+	}
+}
+
+/// Every place of `fixtures/uses/client` that names the field says at the end of its line what it
+/// is: a `use`, a `possible` one, or one `elsewhere`. Those that say nothing are not to be listed.
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(Duration::from_secs(20))]
+async fn uses_tell_every_place_apart() {
+	let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/uses");
+	let mut server = start_server(&root).await;
+	let parcel = root.join("client/app/models/parcel.py");
+	let uri = open(&mut server, &parcel);
+
+	let mut expected = HashMap::from([
+		("use", vec!["client/app/data/x.parcel.csv:1".to_string()]),
+		("possible", vec![]),
+		("elsewhere", vec![]),
+	]);
+	let mut folders = vec![root.join("client")];
+	while let Some(folder) = folders.pop() {
+		for entry in std::fs::read_dir(folder).unwrap() {
+			let path = entry.unwrap().path();
+			if path.is_dir() {
+				folders.push(path);
+				continue;
+			}
+			let name = path.strip_prefix(&root).unwrap().display().to_string();
+			for (line, text) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+				let Some((_, marks)) = (text.rsplit_once(" # "))
+					.or_else(|| text.rsplit_once("<!-- "))
+					.or_else(|| text.rsplit_once(" // "))
+				else {
+					continue;
+				};
+				for mark in marks.trim_end_matches("-->").split_whitespace() {
+					if let Some(lines) = expected.get_mut(mark) {
+						lines.push(format!("{name}:{}", line + 1));
+					}
+				}
+			}
+		}
+	}
+	expected.values_mut().for_each(|lines| lines.sort());
+
+	let gross_kg = position_of(&parcel, "gross_kg");
+	let answer = uses(&mut server, &root, &uri, gross_kg).await;
+	assert_eq!(answer["kind"], "property");
+	assert_eq!(answer["model"], "x.parcel");
+	assert_eq!(
+		lines_of(&root, &answer, "definitions"),
+		["client/app/models/parcel.py:7"]
+	);
+	assert_eq!(lines_of(&root, &answer, "uses"), expected["use"]);
+	assert_eq!(lines_of(&root, &answer, "possible"), expected["possible"]);
+	let elsewhere: HashMap<String, usize> = serde_json::from_value(answer["elsewhere"].clone()).unwrap();
+	assert_eq!(
+		elsewhere.values().sum::<usize>(),
+		expected["elsewhere"].len(),
+		"{elsewhere:?}"
+	);
+	// a module that does not depend on this one has a field of that name too
+	assert_eq!(answer["unrelated"], 2);
+	assert_eq!(answer["unread"], 0);
+
+	// the same answer from a view, where the field is in an expression
+	let views = root.join("client/app/views/parcel_views.xml");
+	let views_uri = open(&mut server, &views);
+	let mut in_view = position_of(&views, "not gross_kg");
+	in_view.character += 5;
+	assert_eq!(uses(&mut server, &root, &views_uri, in_view).await, answer);
+	assert_eq!(
+		definition(&mut server, &root, &views_uri, in_view.line, in_view.character)
+			.await
+			.as_deref(),
+		Some("client/app/models/parcel.py:6:4")
+	);
+
+	// what every model has is only followed on this one
+	let mut write = position_of(&parcel, "def write");
+	write.character += 5;
+	let answer = uses(&mut server, &root, &uri, write).await;
+	assert_eq!(lines_of(&root, &answer, "uses"), ["client/app/models/parcel.py:19"]);
+	assert_eq!(answer["elsewhere"], serde_json::json!({"x.pallet": 1}));
+	assert_eq!(answer["uses"].as_array().unwrap().len(), 3, "{}", answer["uses"]);
+
+	// a model is used by its name, not where that begins the name of another
+	let answer = uses(&mut server, &root, &uri, position_of(&parcel, "x.parcel")).await;
+	assert_eq!(answer["kind"], "model");
+	assert_eq!(
+		lines_of(&root, &answer, "uses"),
+		[
+			"client/app/controllers/api.py:10",
+			"client/app/models/parcel.py:5",
+			"client/app/tests/common.py:14",
+			"client/app/tests/common.py:8",
+			"client/app/views/parcel_views.xml:29",
+			"client/app/views/parcel_views.xml:3",
+			"client/later/__init__.py:5",
+		]
+	);
+
+	_ = server.shutdown(()).await;
+	_ = server.exit(());
+}
+
 /// `path:line:character` of `location`, relative to `root`.
 fn location_at(root: &Path, location: &Location) -> String {
 	let path = location.uri.to_file_path().unwrap();
