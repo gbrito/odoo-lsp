@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::Path;
@@ -22,7 +23,7 @@ use crate::python::references::{Belongs, DEFAULT, Search, is_sql};
 use crate::python::{PropertyUse, PyCompletions, names_in};
 use crate::record::{Record, RecordMetadata};
 use crate::template::gather_templates;
-use crate::uses::{SymbolAt, in_comment, located, reads_as_name};
+use crate::uses::{SymbolAt, located, reads_as_name};
 use crate::{ImStr, errloc, format_loc, some, utils::*};
 use crate::{backend::Backend, backend::Text};
 
@@ -580,11 +581,14 @@ impl Backend {
 				}
 			}
 		}
+		let places = XmlPlaces::new(contents);
 		let defaults = (names_in(contents, 0..contents.len(), &default).into_iter()).map(|start| start + DEFAULT.len());
 		for start in (names_in(contents, 0..contents.len(), prop).into_iter()).chain(defaults) {
+			if search.expired() {
+				return None;
+			}
 			if !seen.contains(&start)
-				&& !in_comment(file, contents, start)
-				&& let Some(is_code) = is_code_in_xml(contents, start)
+				&& let Some(is_code) = places.is_code(start)
 			{
 				let is_name = is_code || contents[..start].ends_with(DEFAULT) || reads_as_name(contents, start, prop);
 				uses.push(PropertyUse {
@@ -2755,10 +2759,25 @@ struct Expression<'a> {
 	on_button: bool,
 }
 
-/// Whether the name at `start` is in code rather than in a text. None if it is that of an element or
-/// an attribute.
-fn is_code_in_xml(contents: &str, start: usize) -> Option<bool> {
-	const ATTRIBUTES: &[&str] = &[
+/// What each place in an XML file is part of, found by going through the file once.
+struct XmlPlaces<'a> {
+	contents: &'a str,
+	comments: Vec<core::ops::Range<usize>>,
+	/// The values of attributes and the texts, in order. Between them are the names of elements and
+	/// attributes.
+	values: Vec<XmlValue>,
+}
+
+struct XmlValue {
+	range: core::ops::Range<usize>,
+	/// Whether it holds code, for a text as far as the element says so.
+	is_code: bool,
+	/// Of a text: whether it is SQL, once that was asked.
+	is_sql: Option<OnceCell<bool>>,
+}
+
+impl<'a> XmlPlaces<'a> {
+	const CODE_ATTRIBUTES: &'static [&'static str] = &[
 		"eval",
 		"expr",
 		"search",
@@ -2768,7 +2787,7 @@ fn is_code_in_xml(contents: &str, start: usize) -> Option<bool> {
 		"default_order",
 		"default_group_by",
 	];
-	const FIELDS: &[&str] = &[
+	const CODE_FIELDS: &'static [&'static str] = &[
 		"code",
 		"domain",
 		"domain_force",
@@ -2778,54 +2797,112 @@ fn is_code_in_xml(contents: &str, start: usize) -> Option<bool> {
 		"sort",
 		"arguments",
 	];
-	let holds_code = |attribute: &str| {
-		is_view_expression(attribute) || attribute.starts_with("t-") || ATTRIBUTES.contains(&attribute)
-	};
-	let before = &contents[..start];
-	for (at, _) in before.rmatch_indices('<') {
-		let tag = &before[at + 1..];
-		if tag.trim_start_matches('/').is_empty() || tag.ends_with(':') && !tag.contains(char::is_whitespace) {
-			return None;
+
+	fn new(contents: &'a str) -> Self {
+		let mut places = Self {
+			contents,
+			comments: vec![],
+			values: vec![],
+		};
+		let end_of = |from: usize, end: &str| {
+			contents[from..]
+				.find(end)
+				.map_or(contents.len(), |at| from + at + end.len())
+		};
+		// whether the text after the last tag is code
+		let mut holds_code = false;
+		let mut text = 0;
+		let mut at = 0;
+		while let Some(found) = contents[at..].find('<') {
+			let start = at + found;
+			let tag = &contents[start + 1..];
+			if tag.starts_with("!--") {
+				at = end_of(start, "-->");
+				places.comments.push(start..at);
+			} else if tag.starts_with("![CDATA[") {
+				at = end_of(start, "]]>");
+			} else if !tag.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '/' | '?' | '!')) {
+				// `a < b`
+				at = start + 1;
+			} else {
+				places.text(text..start, holds_code);
+				(at, holds_code) = places.tag(start + 1);
+				text = at;
+			}
 		}
-		if !tag.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '/')) {
-			// `<![CDATA[`, `a < b`
-			continue;
+		places.text(text..contents.len(), holds_code);
+		places
+	}
+
+	fn text(&mut self, range: core::ops::Range<usize>, is_code: bool) {
+		if !range.is_empty() {
+			self.values.push(XmlValue {
+				range,
+				is_code,
+				is_sql: Some(OnceCell::new()),
+			});
 		}
-		// the quote it is in, and where that began
+	}
+
+	/// Goes through the tag that begins at `start`: where it ends, and whether the text after it is
+	/// code.
+	fn tag(&mut self, start: usize) -> (usize, bool) {
+		let tag = &self.contents[start..];
+		let element = &tag[..tag
+			.find(|c: char| c.is_whitespace() || matches!(c, '>' | '/'))
+			.unwrap_or(tag.len())];
+		let mut name = None;
 		let mut quoted = None;
-		let mut end = None;
+		// where the name of the next attribute can begin
+		let mut before = element.len();
 		for (at, c) in tag.char_indices() {
 			match (quoted, c) {
-				(None, '"' | '\'') => quoted = Some((c, at)),
-				(Some((quote, _)), _) if quote == c => quoted = None,
+				(None, '"' | '\'') => quoted = Some((c, at + 1)),
+				(Some((quote, from)), _) if quote == c => {
+					let attribute = tag[before..from - 1].trim_end().trim_end_matches('=').trim_end();
+					let attribute = attribute.rsplit(char::is_whitespace).next().unwrap_or_default();
+					if attribute == "name" {
+						name = Some(&tag[from..at]);
+					}
+					self.values.push(XmlValue {
+						range: start + from..start + at,
+						is_code: Self::holds_code(attribute),
+						is_sql: None,
+					});
+					quoted = None;
+					before = at + 1;
+				}
 				(None, '>') => {
-					end = Some(at);
-					break;
+					let holds_code = name.is_some_and(|name| match element {
+						"attribute" => Self::holds_code(name),
+						"field" => Self::CODE_FIELDS.contains(&name),
+						_ => false,
+					});
+					return (start + at + 1, holds_code);
 				}
 				_ => {}
 			}
 		}
-		let Some(end) = end else {
-			// <field name="..">
-			let (_, value) = quoted?;
-			let attribute = tag[..value].trim_end().trim_end_matches('=').trim_end();
-			return Some(holds_code(
-				attribute.rsplit(char::is_whitespace).next().unwrap_or_default(),
-			));
-		};
-		let (tag, text) = (&tag[..end], &tag[end..]);
-		let named = (tag.split_once("name="))
-			.and_then(|(_, name)| name.trim_start_matches(['"', '\'']).split(['"', '\'']).next());
-		let is_field = tag.starts_with("field");
-		let rest = &contents[start..];
-		let text_after = &rest[..rest.find('<').unwrap_or(rest.len())];
-		return Some(
-			named.is_some_and(|name| {
-				tag.starts_with("attribute") && holds_code(name) || is_field && FIELDS.contains(&name)
-			}) || is_sql(&[text, text_after].concat()),
-		);
+		(self.contents.len(), false)
 	}
-	Some(false)
+
+	fn holds_code(attribute: &str) -> bool {
+		is_view_expression(attribute) || attribute.starts_with("t-") || Self::CODE_ATTRIBUTES.contains(&attribute)
+	}
+
+	/// Whether the name at `start` is in code rather than in a text. None if it is in a comment, or
+	/// that of an element or an attribute.
+	fn is_code(&self, start: usize) -> Option<bool> {
+		let comment = self.comments.partition_point(|comment| comment.end <= start);
+		if (self.comments.get(comment)).is_some_and(|comment| comment.contains(&start)) {
+			return None;
+		}
+		let value = self.values.partition_point(|value| value.range.end <= start);
+		let value = self.values.get(value).filter(|value| value.range.contains(&start))?;
+		let is_sql = (value.is_sql.as_ref())
+			.is_some_and(|known| *known.get_or_init(|| is_sql(&self.contents[value.range.clone()])));
+		Some(value.is_code || is_sql)
+	}
 }
 
 /// Whether an attribute in the arch of a view holds a Python expression on the view's records.

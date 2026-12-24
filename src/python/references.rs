@@ -90,6 +90,8 @@ impl Backend {
 		let owners = self.property_owners(model, prop);
 		let family = (owners.iter())
 			.flat_map(|&owner| self.model_family(owner, prop))
+			// every model inherits from `base`: `self` in a class extending it can be any
+			.filter(|&model| _R(model) != "base" || self.has_property(model, prop))
 			.collect::<HashSet<_>>();
 		let files = self.files_seeing(&owners, search);
 		search.scan(&files, |file| {

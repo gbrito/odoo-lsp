@@ -211,14 +211,17 @@ impl Backend {
 
 	/// Whether `name` is still at `definition`, as far as can be told.
 	fn still_defines(&self, definition: &Location, name: &str) -> bool {
-		let text = (definition.uri.to_file_path()).and_then(|file| self.source_text(&file));
-		text.is_none_or(|text| {
-			let line = (text.lines().nth(definition.range.start.line as usize)).unwrap_or_default();
-			let line = line.trim_start();
-			let line = line.strip_prefix("async ").unwrap_or(line).trim_start();
-			let line = line.strip_prefix("def ").unwrap_or(line).trim_start();
-			names_in(line, 0..line.len(), name).first() == Some(&0)
-		})
+		let Some(file) = definition.uri.to_file_path() else {
+			return true;
+		};
+		let Some(text) = self.source_text(&file) else {
+			return file.exists();
+		};
+		let line = (text.lines().nth(definition.range.start.line as usize)).unwrap_or_default();
+		let line = line.trim_start();
+		let line = line.strip_prefix("async ").unwrap_or(line).trim_start();
+		let line = line.strip_prefix("def ").unwrap_or(line).trim_start();
+		names_in(line, 0..line.len(), name).first() == Some(&0)
 	}
 
 	/// Where `model` is named: as a whole string, element text or attribute, or in the id of its

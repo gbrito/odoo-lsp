@@ -46,6 +46,12 @@
             </xpath>
         </field>
     </record>
+    <record id="action_parcel" model="ir.actions.server">
+        <field name="code"><![CDATA[
+if 1<lane and carrier: # carrier:possible
+    log("a < b", carrier) # carrier:possible
+]]></field>
+    </record>
     <record id="filter_parcel" model="ir.filters">
         <field name="model_id">x.parcel</field>
         <field name="domain">[('carrier', '=', 'x')]</field> <!-- carrier:possible -->

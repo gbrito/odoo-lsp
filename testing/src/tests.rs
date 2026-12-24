@@ -600,8 +600,12 @@ async fn uses_tell_every_place_apart() {
 	// module does not depend on its own
 	let answer = uses(&mut server, &root, &uri, position_of(&parcel, "x.parcel")).await;
 	assert_eq!(answer["kind"], "model");
-	assert_eq!(
-		lines_of(&root, &answer, "uses"),
+	let turns = "client/app/models/turns.py";
+	let mut named = (std::fs::read_to_string(root.join(turns)).unwrap().lines().enumerate())
+		.filter(|(_, line)| line.contains(r#""x.parcel""#))
+		.map(|(line, _)| format!("{turns}:{}", line + 1))
+		.collect::<Vec<_>>();
+	named.extend(
 		[
 			"client/app/controllers/api.py:10",
 			"client/app/lib/api.py:2",
@@ -618,7 +622,7 @@ async fn uses_tell_every_place_apart() {
 			"client/app/tests/common.py:14",
 			"client/app/tests/common.py:8",
 			"client/app/views/carrier_views.xml:3",
-			"client/app/views/carrier_views.xml:50",
+			"client/app/views/carrier_views.xml:56",
 			"client/app/views/parcel_views.xml:29",
 			"client/app/views/parcel_views.xml:3",
 			"client/far/soft.py:2",
@@ -626,7 +630,10 @@ async fn uses_tell_every_place_apart() {
 			"client/later/__init__.py:5",
 			"client/linked/__init__.py:5",
 		]
+		.map(String::from),
 	);
+	named.sort();
+	assert_eq!(lines_of(&root, &answer, "uses"), named);
 	// its table
 	let mut tables = marked(&root, "table:").remove("possible").unwrap();
 	tables.extend(
@@ -766,6 +773,11 @@ async fn uses_are_of_the_files_as_they_are_now() {
 		lines_of(&root, &answer, "uses"),
 		["client/foo/asking.py:5", "client/foo/model.py:6"]
 	);
+
+	// nor that the file is gone
+	std::fs::remove_file(&model).unwrap();
+	let answer = uses(&mut server, &root, &uri, position_of(&asking, "close")).await;
+	assert_eq!(lines_of(&root, &answer, "definitions"), Vec::<String>::new());
 
 	_ = server.shutdown(()).await;
 	_ = server.exit(());
