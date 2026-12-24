@@ -653,6 +653,24 @@ impl Index {
 					return ControlFlow::Continue(true);
 				}
 			}
+			"if_statement" | "match_statement" if !node.byte_range().contains_end(offset) => {
+				// what a `match` has no case for is not looked into
+				let otherwise = (node.named_children(&mut node.walk())).any(|clause| clause.kind() == "else_clause");
+				scope.enter_choice(otherwise);
+				return ControlFlow::Continue(true);
+			}
+			"case_clause" => {
+				for pattern in PreTravel::new(node) {
+					match pattern.kind() {
+						"block" => break,
+						"identifier" if is_capture(pattern) => self.bind(pattern, None, scope, contents),
+						_ => {}
+					}
+				}
+			}
+			"while_statement" if node.byte_range().contains_end(offset) => {
+				self.bind_round_before(node, None, scope, contents);
+			}
 			"assignment" | "named_expression" => {
 				let side =
 					|field: &str, or: &str| (node.child_by_field_name(field)).or_else(|| node.child_by_field_name(or));
@@ -683,6 +701,9 @@ impl Index {
 					&& !rhs.byte_range().contains_end(offset)
 				{
 					let each = (self.type_of(rhs, scope, contents)).and_then(|type_| self.type_of_iterable(type_));
+					if node.byte_range().contains_end(offset) {
+						self.bind_round_before(node, Some((lhs, each)), scope, contents);
+					}
 					self.bind(lhs, each, scope, contents);
 				}
 				return ControlFlow::Continue(true);
@@ -703,9 +724,7 @@ impl Index {
 					break;
 				}
 				scope.enter(inherit_super);
-				if is_nested_function(function) {
-					self.bind_parameters(function, scope, contents);
-				}
+				self.bind_parameters(function, is_nested_function(function), scope, contents);
 				return ControlFlow::Continue(true);
 			}
 			"list_comprehension" | "set_comprehension" | "dictionary_comprehension" | "generator_expression"
@@ -715,7 +734,7 @@ impl Index {
 			}
 			"lambda" if node.byte_range().contains_end(offset) => {
 				let records = self.mapped_over(node, scope, contents);
-				self.bind_parameters(node, scope, contents);
+				self.bind_parameters(node, true, scope, contents);
 				// model.{mapped,filtered,sorted,*}(lambda rec: ..)
 				if let Some(records) = records
 					&& let Some(rec) = dig!(node, lambda_parameters.identifier)
@@ -997,7 +1016,8 @@ impl Index {
 			"boolean_operator" => {
 				// For `or`: result could be either left or right
 				// For `and`: if truthy returns right, if falsy returns left
-				// In both cases, the result is a union of both types
+				// In both cases, the result is a union of both types. What is falsy is no record worth
+				// mentioning, so that of an unknown type on the left of an `and` says nothing.
 				let left = node
 					.child_by_field_name("left")
 					.and_then(|n| self.type_of(n, scope, contents));
@@ -1005,11 +1025,11 @@ impl Index {
 					.child_by_field_name("right")
 					.and_then(|n| self.type_of(n, scope, contents));
 
-				match (left, right) {
-					(Some(l), Some(r)) => type_cache().union([l, r]),
-					(Some(l), None) | (None, Some(l)) => Some(l),
-					(None, None) => None,
+				let is_and = (node.child_by_field_name("operator")).is_some_and(|operator| operator.kind() == "and");
+				if is_and && left.is_none() {
+					return right;
 				}
+				either_type(left, right)
 			}
 			"conditional_expression" => {
 				// a if b else c
@@ -1023,11 +1043,7 @@ impl Index {
 					.python_nth_named_child::<2>()
 					.and_then(|child| self.type_of(child, scope, contents));
 
-				match (then_ty, else_ty) {
-					(Some(a), Some(b)) => type_cache().union([a, b]),
-					(Some(a), None) | (None, Some(a)) => Some(a),
-					(None, None) => None,
-				}
+				either_type(then_ty, else_ty)
 			}
 			"dictionary_comprehension" => {
 				let pair = dig!(node, pair)?;
@@ -1077,14 +1093,29 @@ impl Index {
 				Some(_T!(Type::DictBag(properties)))
 			}
 			"list" => {
-				let mut slot = ListElement::Vacant;
+				let mut slot = None;
+				let mut all_known = true;
 				for child in node.named_children(&mut node.walk()) {
-					if let Some(child) = self.type_of(child, scope, contents) {
-						slot = ListElement::Occupied(child);
+					if child.kind() == "comment" {
+						continue;
+					}
+					let type_ = self.type_of(child, scope, contents);
+					all_known &= type_.is_some();
+					slot = if slot.is_some() {
+						either_type(slot, type_)
+					} else {
+						type_
+					};
+					// of a long list of values, the first will do
+					if slot.is_some_and(|slot| !is_record_or_unknown(_TR!(slot))) {
+						all_known = true;
 						break;
 					}
 				}
-				Some(_T!(Type::List(slot)))
+				if !all_known && slot.is_some() {
+					slot = either_type(slot, None);
+				}
+				Some(_T!(Type::List(slot.map_or(ListElement::Vacant, ListElement::Occupied))))
 			}
 			"expression_list" | "tuple" => {
 				let mut cursor = node.walk();
@@ -1122,10 +1153,68 @@ impl Index {
 			}
 			Type::Union(types) => {
 				// Union of iterable element types from each union member
-				let element_types: Vec<TypeId> = types.iter().filter_map(|tid| self.type_of_iterable(*tid)).collect();
-				type_cache().union(element_types)
+				let types = types
+					.iter()
+					.filter(|&&tid| !matches!(_TR!(tid), Type::None | Type::PyBuiltin(_)));
+				self.known(types.map(|&tid| self.type_of_iterable(tid)))
 			}
 			_ => None,
+		}
+	}
+	/// The union of `types`, if one of them is known at all.
+	fn known(&self, types: impl Iterator<Item = Option<TypeId>>) -> Option<TypeId> {
+		let types = types.map(|type_| type_.unwrap_or_else(|| _T!(Type::Value)));
+		type_cache().union(types).filter(|&type_| *_TR!(type_) != Type::Value)
+	}
+	/// In a loop, a name may also be what the round before has bound it to further down.
+	/// `target` is what a `for` binds itself, and to what.
+	fn bind_round_before(
+		&self,
+		statement: Node,
+		target: Option<(Node, Option<TypeId>)>,
+		scope: &mut Scope,
+		contents: &str,
+	) {
+		let Some(body) = statement.child_by_field_name("body") else {
+			return;
+		};
+		let mut rebound = vec![];
+		for node in PreTravel::new(body) {
+			let target = match node.kind() {
+				"assignment" | "for_statement" => node.child_by_field_name("left"),
+				"named_expression" => node.child_by_field_name("name"),
+				"as_pattern_target" => Some(node),
+				_ => None,
+			};
+			for name in target.into_iter().flat_map(PreTravel::new) {
+				let is_name = name.kind() == "identifier"
+					&& !(name.parent()).is_some_and(|parent| matches!(parent.kind(), "attribute" | "subscript"));
+				let name = &contents[name.byte_range()];
+				if is_name && !rebound.contains(&name) && (scope.get(name)).is_some_and(|type_| !type_.is_dictlike()) {
+					rebound.push(name);
+				}
+			}
+		}
+		if rebound.is_empty() {
+			return;
+		}
+		let mut round = scope.clone();
+		let depth = round.depth();
+		if let Some((target, type_)) = target {
+			self.bind(target, type_, &mut round, contents);
+		}
+		// what a `continue` leaves behind is there as well
+		let after = statement.end_byte() + 1;
+		let (mut round, _) = Self::walk_scope(body, Some(round), |scope, node| {
+			self.build_scope(scope, node, after, contents).map_break(|_| None::<()>)
+		});
+		while round.depth() > depth {
+			round.exit();
+		}
+		for name in rebound {
+			if let Some(type_) = round.get(name) {
+				scope.may_be(name.to_string(), type_.clone());
+			}
 		}
 	}
 	fn comprehension_scope(&self, node: Node, scope: &Scope, contents: &str) -> Option<Scope> {
@@ -1170,9 +1259,9 @@ impl Index {
 		}
 		None
 	}
-	/// Binds the parameters of a function or lambda within another, which hide the names around
-	/// it, to their defaults.
-	fn bind_parameters(&self, function: Node, scope: &mut Scope, contents: &str) {
+	/// Binds the parameters of a function or lambda to their defaults. Those that are bound already
+	/// hold what it is called with, or `self`, unless they are names `around` it that these hide.
+	fn bind_parameters(&self, function: Node, around: bool, scope: &mut Scope, contents: &str) {
 		let Some(parameters) = function.child_by_field_name("parameters") else {
 			return;
 		};
@@ -1183,8 +1272,14 @@ impl Index {
 					"identifier" => parameter,
 					_ => (parameter.child_by_field_name("name")).or_else(|| parameter.python_nth_named_child::<0>())?,
 				};
-				let default = parameter.child_by_field_name("value");
-				Some((name, default.and_then(|default| self.type_of(default, scope, contents))))
+				if !around && scope.get(&contents[name.byte_range()]).is_some() {
+					return None;
+				}
+				let default = (parameter.child_by_field_name("value"))
+					.and_then(|default| self.type_of(default, scope, contents))
+					// `partner=None` says that it can be left out, not what it is
+					.filter(|&default| !matches!(_TR!(default), Type::None | Type::PyBuiltin(_)));
+				Some((name, default))
 			})
 			.collect::<Vec<_>>();
 		for (name, default) in defaults {
@@ -1258,6 +1353,8 @@ impl Index {
 				// form = Form(self.env[".."])
 				"Form" => return self.type_of(dig!(call, [1].[0])?, scope, contents),
 				"super" => {}
+				// a parameter, or what a local variable holds
+				func_name if scope.get(func_name).is_some() => return None,
 				func_name => {
 					// Try to look up as a module-level function
 					use crate::model::Function;
@@ -1308,7 +1405,14 @@ impl Index {
 			let class = class::plain_class_of_self(object, contents)?;
 			return self.plain_class_method_rtype(class, contents, scope.current_path, method);
 		};
+		self.type_of_call(func, call, scope, contents)
+	}
+	/// What `call` returns when what it calls is of type `func`.
+	fn type_of_call(&self, func: TypeId, call: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
 		match _TR!(func) {
+			Type::Union(types) => {
+				self.known((types.iter()).map(|&func| self.type_of_call(func, call, scope, contents)))
+			}
 			// self.env(user=..)
 			Type::Env => Some(func),
 			Type::RefFn => {
@@ -1519,7 +1623,6 @@ impl Index {
 			| Type::Iterable(..)
 			| Type::Tuple(..)
 			| Type::PythonMethod(..)
-			| Type::Union(..)
 			| Type::Function(..)
 			| Type::None => None,
 		}
@@ -1588,7 +1691,16 @@ impl Index {
 			let class = class::plain_class_of_self(lhs, contents)?;
 			return self.plain_class_attribute(class, contents, scope.current_path, attrname);
 		};
+		self.type_of_attribute_on(lhsid, rhs, scope, contents)
+	}
+	/// The type of the attribute `rhs` of something of type `lhsid`.
+	fn type_of_attribute_on(&self, lhsid: TypeId, rhs: Node<'_>, scope: &Scope, contents: &str) -> Option<TypeId> {
+		let attrname = &contents[rhs.byte_range()];
 		let lhs = _TR!(lhsid);
+		if let Type::Union(types) = lhs {
+			let types = (types.iter()).filter(|&&tid| is_record_or_unknown(_TR!(tid)));
+			return self.known(types.map(|&tid| self.type_of_attribute_on(tid, rhs, scope, contents)));
+		}
 		match &contents[rhs.byte_range()] {
 			"env" if matches!(lhs, Type::Model(..) | Type::HttpRequest) => Some(Type::Env),
 			"__class__" if matches!(lhs, Type::Model(..)) => Some(lhs.clone()),
@@ -2092,9 +2204,9 @@ impl Index {
 		let _evaluating = Evaluating::enter(Callable::Method(model, method))?;
 
 		let (argnames, mut scope) = parameters.unwrap_or_default();
-		let cache_key = argnames
-			.into_iter()
-			.map(|arg| _T!(scope.get(&*arg).cloned().unwrap_or(Type::Value)))
+		// Models that inherit a method may share it, and with it what it returned.
+		let cache_key = core::iter::once(_T!(Type::Model(_R(model).into())))
+			.chain((argnames.into_iter()).map(|arg| _T!(scope.get(&*arg).cloned().unwrap_or(Type::Value))))
 			.collect::<Vec<_>>();
 		if let Some(tid) = method_obj.eval_cache.get(&cache_key) {
 			drop(model_entry);
@@ -2161,12 +2273,7 @@ impl Index {
 				&& let Some(child) = node.python_nth_named_child::<0>()
 				&& let Some(type_) = self.type_of(child, scope, &contents)
 			{
-				let type_ = type_cache().resolve(type_);
-				let resolved = match self.try_resolve_model(type_, scope) {
-					Some(model) => _T!(Type::Model(ImStr::from(_R(model)))),
-					None => _T!(type_.clone()),
-				};
-				return_types.push(resolved);
+				return_types.push(self.outside_of(type_, scope));
 			}
 
 			// Collect calls for call hierarchy
@@ -2195,6 +2302,13 @@ impl Index {
 			Some(tid)
 		} else {
 			None
+		}
+	}
+	/// What a `type_` returned from `scope` is outside of it, where there is no such `super()`.
+	fn outside_of(&self, type_: TypeId, scope: &Scope) -> TypeId {
+		match _TR!(type_) {
+			Type::Union(_) => type_,
+			known => (self.try_resolve_model(known, scope)).map_or(type_, |model| _T!(Type::Model(_R(model).into()))),
 		}
 	}
 	/// Evaluates the return type of a module-level function.
@@ -2281,6 +2395,7 @@ impl Index {
 					// Try to infer type from default value
 					if let Some(value_node) = param.python_nth_named_child::<1>()
 						&& let Some(type_) = self.type_of(value_node, &scope, &contents)
+						&& *_TR!(type_) != Type::None
 					{
 						scope.insert(name.to_string(), type_cache().resolve(type_).clone());
 					} else {
@@ -2309,12 +2424,7 @@ impl Index {
 				&& let Some(child) = node.python_nth_named_child::<0>()
 				&& let Some(type_) = self.type_of(child, scope, &contents)
 			{
-				let type_ = type_cache().resolve(type_);
-				let resolved = match self.try_resolve_model(type_, scope) {
-					Some(model) => _T!(Type::Model(ImStr::from(_R(model)))),
-					None => _T!(type_.clone()),
-				};
-				return_types.push(resolved);
+				return_types.push(self.outside_of(type_, scope));
 			}
 
 			// Collect calls for call hierarchy
@@ -2552,12 +2662,31 @@ fn is_nested_function(function: Node<'_>) -> bool {
 	false
 }
 
+/// The union of both types; one that is not known may be anything.
+fn either_type(a: Option<TypeId>, b: Option<TypeId>) -> Option<TypeId> {
+	a.or(b)?;
+	type_cache().union([a, b].map(|type_| type_.unwrap_or_else(|| _T!(Type::Value))))
+}
+
+/// Whether `name`, an identifier in the patterns of a `case`, is bound to what it stands for.
+fn is_capture(name: Node<'_>) -> bool {
+	let Some(outer) = name.parent() else { return false };
+	match outer.kind() {
+		"as_pattern" | "splat_pattern" => true,
+		// `Status.DONE`, `Point(..)`
+		"dotted_name" => {
+			outer.named_child_count() == 1 && !(outer.parent()).is_some_and(|outer| outer.kind() == "class_pattern")
+		}
+		_ => false,
+	}
+}
+
 /// If `block` may or may not have run before the code at `offset`: whether that code cannot come
 /// after it. It is then in another branch, or this one ends in a `return`.
 fn branch_before(block: Node<'_>, offset: usize) -> Option<bool> {
 	let clause = block.parent()?;
 	let statement = match clause.kind() {
-		"if_statement" | "while_statement" | "for_statement" => clause,
+		"if_statement" | "while_statement" | "for_statement" | "try_statement" => clause,
 		"elif_clause" | "else_clause" | "except_clause" | "except_group_clause" => clause.parent()?,
 		// (match_statement (block (case_clause (block))))
 		"case_clause" => clause.parent()?.parent()?,
@@ -2566,18 +2695,56 @@ fn branch_before(block: Node<'_>, offset: usize) -> Option<bool> {
 	if block.byte_range().contains_end(offset) {
 		return None;
 	}
-	let other_branch =
-		matches!(statement.kind(), "if_statement" | "match_statement") && statement.byte_range().contains_end(offset);
+	let within = statement.byte_range().contains_end(offset);
+	if statement.kind() != "try_statement" {
+		let other_branch = within && matches!(statement.kind(), "if_statement" | "match_statement");
+		return Some(other_branch || leaves(block, offset));
+	}
+	let catches = |clause: Node| matches!(clause.kind(), "except_clause" | "except_group_clause");
+	let clauses = statement.named_children(&mut statement.walk()).collect::<Vec<_>>();
+	let clause_at = (clauses.iter()).find(|clause| within && clause.byte_range().contains_end(offset));
+	match clause_at.map(|clause| clause.kind()) {
+		Some("finally_clause") => Some(false),
+		// the exception was raised in the block of the `try`, by any of its statements
+		Some("except_clause" | "except_group_clause") => Some(clause != statement),
+		// no exception was raised
+		Some(_) => catches(clause).then_some(true),
+		None if leaves(block, offset) => Some(true),
+		None if catches(clause) => Some(false),
+		None => {
+			let all_leave = (clauses.iter().filter(|&&clause| catches(clause))).all(|clause| {
+				(clause.named_children(&mut clause.walk()).last()).is_some_and(|block| leaves(block, offset))
+			});
+			(!all_leave).then_some(false)
+		}
+	}
+}
+
+/// Whether the code at `offset`, further down than `block`, is not what comes after it.
+fn leaves(block: Node<'_>, offset: usize) -> bool {
 	let last = (block.named_children(&mut block.walk()))
 		.filter(|statement| statement.kind() != "comment")
 		.last();
-	let left = last.is_some_and(|last| {
-		matches!(
-			last.kind(),
-			"return_statement" | "raise_statement" | "continue_statement" | "break_statement"
-		)
-	});
-	Some(other_branch || left)
+	let Some(last) = last else { return false };
+	match last.kind() {
+		"return_statement" | "raise_statement" => true,
+		// whichever branch it takes
+		"if_statement" => {
+			let clauses = last.named_children(&mut last.walk()).collect::<Vec<_>>();
+			let blocks = (clauses.iter()).filter_map(|clause| match clause.kind() {
+				"block" => Some(*clause),
+				"elif_clause" | "else_clause" => clause.named_children(&mut clause.walk()).last(),
+				_ => None,
+			});
+			clauses.iter().any(|clause| clause.kind() == "else_clause")
+				&& blocks.into_iter().all(|block| leaves(block, offset))
+		}
+		// to further down in the loop only
+		"continue_statement" | "break_statement" => (core::iter::successors(block.parent(), |node| node.parent()))
+			.find(|node| matches!(node.kind(), "for_statement" | "while_statement"))
+			.is_some_and(|around| around.byte_range().contains_end(offset)),
+		_ => false,
+	}
 }
 
 /// The function around `offset` that is in no other and in no class: a hook, the `migrate` of a

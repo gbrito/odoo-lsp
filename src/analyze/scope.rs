@@ -1,4 +1,10 @@
-use std::{borrow::Borrow, collections::HashMap, fmt::Debug, iter::FusedIterator, sync::Arc};
+use std::{
+	borrow::Borrow,
+	collections::{HashMap, HashSet},
+	fmt::Debug,
+	iter::FusedIterator,
+	sync::Arc,
+};
 
 use tracing::instrument;
 
@@ -33,6 +39,17 @@ pub struct Scope {
 	pub(super) own_method: Option<Arc<OwnMethod>>,
 	/// Whether what is bound here may hold after it: in a branch or a loop, unlike a function.
 	branch: bool,
+	/// The branches of the `if` or `match` this is the scope of, as far as they have been left.
+	choice: Option<Choice>,
+}
+
+/// Branches of which at most one runs.
+#[derive(Clone)]
+struct Choice {
+	/// What each binds, but for those nothing comes after.
+	branches: Vec<HashMap<String, Type>>,
+	/// Whether one of them runs for sure.
+	exhaustive: bool,
 }
 
 /// A method and its class, both by their bytes in the file.
@@ -92,18 +109,55 @@ impl Scope {
 		self.enter(true);
 		self.branch = true;
 	}
+	/// Enters a statement of several branches, each of which starts from what holds before all.
+	pub fn enter_choice(&mut self, exhaustive: bool) {
+		self.enter(true);
+		self.choice = Some(Choice {
+			branches: vec![],
+			exhaustive,
+		});
+	}
 	pub fn exit(&mut self) {
 		let Some(parent) = self.parent.take() else { return };
 		let inner = core::mem::replace(self, *parent);
-		if inner.branch {
+		if inner.branch
+			&& let Some(choice) = &mut self.choice
+		{
+			choice.branches.push(inner.variables);
+			return;
+		}
+		if inner.branch || inner.choice.is_some() {
 			for (name, after) in inner.variables {
-				let type_ = match self.get(&*name) {
-					Some(before) => either(before.clone(), after),
-					None => after,
-				};
-				self.insert(name, type_);
+				self.may_be(name, after);
 			}
 		}
+		let Some(Choice { branches, exhaustive }) = inner.choice else {
+			return;
+		};
+		let names = branches.iter().flat_map(HashMap::keys).collect::<HashSet<_>>();
+		for name in names {
+			let mut bound = 0;
+			let after = (branches.iter().filter_map(|branch| branch.get(name)))
+				.inspect(|_| bound += 1)
+				.cloned()
+				.reduce(either);
+			match after {
+				Some(after) if exhaustive && bound == branches.len() => self.insert(name.clone(), after),
+				Some(after) => self.may_be(name.clone(), after),
+				None => {}
+			}
+		}
+	}
+	/// Says that `name` is either what it was, or `after`.
+	pub fn may_be(&mut self, name: String, after: Type) {
+		let type_ = match self.get(&*name) {
+			Some(before) => either(before.clone(), after),
+			None => after,
+		};
+		self.insert(name, type_);
+	}
+	pub fn depth(&self) -> usize {
+		core::iter::successors(self.parent.as_deref(), |scope| scope.parent.as_deref()).count()
 	}
 	/// Iterates over the current scope and its parents.
 	/// If the same variable is defined multiple times in the tree,
